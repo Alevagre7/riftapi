@@ -33,8 +33,12 @@ The 2–4 week window between an expansion's public announcement and its officia
 _Avoid_: "Pre-release window" (pre-release has a separate meaning in TCG events), "Preview season" (less precise)
 
 **Gallery Snapshot**:
-The set of Cards known to the local store at a given moment. The Snapshot is what the API serves. The Snapshot is replaced (not merged) by a successful sync.
+The coherent set of Cards and derived Set metadata currently served. The Gallery Snapshot is authoritative between Sync Attempts and changes only when a complete candidate is accepted.
 _Avoid_: "Cache" (the store is authoritative between syncs, not a cache)
+
+**Sync Attempt**:
+An attempt to produce and publish a new Gallery Snapshot. It either succeeds atomically, making the complete new Snapshot current, or fails and leaves the current Snapshot unchanged. Failure details remain observable even while the prior Snapshot continues serving Cards.
+_Avoid_: "Refresh" (the codebase and operational vocabulary use "sync"), "Snapshot" for the attempt itself
 
 ## Source of Truth
 
