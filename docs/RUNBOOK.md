@@ -58,7 +58,7 @@ sudo systemctl start riftapi-scraper.service
 journalctl -u riftapi-scraper.service -n 50
 # Or, after it returns:
 curl -s http://localhost:8080/health
-# → 200 means reachable (healthy or degraded). 503 means the last sync failed.
+# → 200 means reachable (healthy or degraded). 503 means the latest Sync Attempt failed.
 ```
 
 To turn the sync off again after the release:
@@ -74,10 +74,10 @@ what stops it from doing anything. The `Persistent=true` setting on
 the timer means a missed sync (e.g. the Pi was off at 03:00) will
 be retried on the next boot — but only if `RIFTAPI_SYNC_ENABLED=true`.
 
-## Reading the last sync status
+## Reading the latest Snapshot and Sync Attempt
 
-The `/health` endpoint reports the last sync's outcome. Run from
-any host on the LAN:
+The `/health` endpoint reports the current published Gallery Snapshot and the
+latest Sync Attempt separately. Run from any host on the LAN:
 
 ```bash
 curl -s http://riftapi.lan/health | jq .
@@ -86,35 +86,47 @@ curl -s http://riftapi.lan/health | jq .
 ```json
 {
   "status": "ok",
-  "last_sync_at": "2026-07-19T03:00:42Z",
-  "last_sync_input_count": 1178,
-  "last_status": "ok",
-  "last_error": ""
+  "degraded": false,
+  "snapshot": {
+    "published_at": "2026-07-19T03:00:42Z",
+    "card_count": 1178,
+    "build_id": "build-abc"
+  },
+  "last_attempt": {
+    "attempted_at": "2026-07-19T03:00:42Z",
+    "status": "ok",
+    "error": null
+  }
 }
 ```
 
-`status` is `ok`, `degraded`, or `error`. `degraded` (HTTP 200) means
-no successful snapshot has met the configured card-count threshold;
-`error` (HTTP 503) means the last run failed or the store is
-unreachable. The `last_status` field distinguishes an initial store
-from a failed run.
+`status` is `ok`, `degraded`, or `error`. `degraded` (HTTP 200) means no
+successful Snapshot has met the configured card-count threshold, or no
+publication/attempt exists yet. `error` (HTTP 503) means the latest attempt
+failed or the store is unreachable. After a failed attempt, `snapshot` still
+identifies the prior readable publication; `last_attempt` contains the causal
+failure.
 
-For a quick post-mortem, the same fields are in the
-`sync_state` table:
+For a direct post-mortem, query the split singleton state:
 
 ```bash
-sqlite3 /data/riftapi.db "SELECT last_sync_at, last_status, last_card_count, substr(last_error, 1, 80) FROM sync_state"
+sqlite3 /data/riftapi.db "SELECT published_at, published_card_count, published_build_id, last_attempt_at, last_attempt_status, substr(last_attempt_error, 1, 80) FROM sync_state"
 ```
+
+On startup, the store applies the split-state migration once. A legacy
+successful state keeps its known publication timestamp, Card count, build ID,
+and successful attempt. A legacy failed state keeps only the failure metadata,
+derives the current Snapshot Card count from `cards`, and leaves
+`published_at` and `build_id` null because those facts were not recoverable.
 
 ## Re-running a failed sync
 
-A failed sync is usually upstream (the gallery page changed, the
-bot-protection kicked in, or the JSON shape drifted). The first
-step is to read the last error and the recent log:
+A failed sync is usually upstream (the gallery page changed, bot-protection
+kicked in, or the JSON shape drifted). Read the attempt error and recent log:
 
 ```bash
 journalctl -u riftapi-scraper.service -n 100
-sqlite3 /data/riftapi.db "SELECT last_error FROM sync_state"
+sqlite3 /data/riftapi.db "SELECT last_attempt_error FROM sync_state"
 ```
 
 If the upstream is the problem, wait a few hours and trigger a
@@ -189,16 +201,12 @@ sudo $EDITOR /etc/riftapi/riftapi.env
 #    process to restart — the sync binary reads the env at start.
 ```
 
-The chat id (`RIFTAPI_TELEGRAM_ADMIN_CHAT_ID`) does not need to
-change unless the admin's chat id changed (e.g. the admin deleted
-their account and got a new one).
-
 ## Common failure modes
 
 ### Sync returns 503 on /health
 
-`last_status` is `failed`; `last_error` has the upstream's
-response or the parse error. Most common causes:
+The `last_attempt.status` is `failed`; `last_attempt.error` has the upstream
+response or parse error. The prior `snapshot` remains the data being served.
 
 - **Upstream change**: the gallery page structure moved. The
   scraper's `TransformCard` log line names the offending card

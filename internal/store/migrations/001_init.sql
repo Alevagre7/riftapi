@@ -1,15 +1,13 @@
 -- 001_init.sql — initial schema for riftapi.
 --
--- Three tables, all designed around the riftcodex wire format:
---   cards       — one row per Card. The full riftcodex Card JSON is
---                 stored in `payload`; the indexed columns (riftbound_id,
---                 name, set_id, collector_number) are denormalised for
---                 fast lookups by the API.
---   sets        — one row per Set. The full Set JSON is in `payload`;
---                 set_id and card_count are indexed.
---   sync_state  — exactly one row (id=1) holding the most recent sync's
---                 outcome. Read by the /health endpoint, written by the
---                 scraper.
+-- This migration is retained as the historical starting point for existing
+-- databases. Migration 002 rebuilds its legacy sync_state columns into the
+-- published Snapshot/latest Sync Attempt model before the store is used.
+--
+-- cards       — one row per Card. The full Card JSON is stored in payload;
+--               indexed columns are denormalised for API lookups.
+-- sets        — one row per Set with its full JSON payload.
+-- sync_state  — the legacy singleton shape consumed only by migration 002.
 
 CREATE TABLE IF NOT EXISTS cards (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

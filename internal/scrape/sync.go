@@ -14,11 +14,10 @@ import (
 )
 
 // Syncer orchestrates a full sync: fetch the upstream gallery, parse
-// it, transform each card, and write the result to the store. On any
-// failure it updates sync_state and (if configured) sends a Telegram
-// alert. A successful Run replaces the store's snapshot with the new
-// one in place; the API continues to read the same SQLite file with
-// WAL mode, so reads see the new data as it lands.
+// it, transform each card, validate a candidate, and publish it to the store.
+// On failure it records only the latest Sync Attempt and (if configured) sends
+// a Telegram alert. A successful Run replaces the store's Gallery Snapshot
+// atomically with its successful attempt metadata.
 //
 // The Syncer owns no goroutines and is safe to run from a single
 // caller (the riftapi-scraper binary, in our case).
@@ -45,8 +44,7 @@ type Syncer struct {
 	Required []string
 
 	// BuildID is an opaque upstream identifier (the Next.js build
-	// id, if available) recorded in sync_state on success. Empty is
-	// fine.
+	// id, if available) recorded on the published Snapshot. Empty is fine.
 	BuildID string
 }
 
@@ -60,10 +58,10 @@ type snapshotCandidate struct {
 	BuildID   string
 }
 
-// Run executes one sync. The returned error is also reflected in the
-// store's sync_state and (if Alert is configured) sent to Telegram.
-// On success, the store's card and sync_state tables reflect the
-// freshly-parsed page.
+// Run executes one Sync Attempt. The returned error is also reflected in the
+// latest attempt state and (if Alert is configured) sent to Telegram.
+// On success, Cards, Sets, Snapshot metadata, and successful attempt metadata
+// are committed together.
 func (s *Syncer) Run(ctx context.Context) error {
 	if s.Store == nil {
 		return fmt.Errorf("syncer: Store is required")
@@ -98,10 +96,9 @@ func (s *Syncer) Run(ctx context.Context) error {
 	return nil
 }
 
-// fail records the error in sync_state, sends a Telegram alert if one
-// is configured, and returns the original error so the caller can
-// decide what to do (typically: exit non-zero so systemd restarts on
-// the next scheduled run).
+// fail records the error as the latest Sync Attempt, sends a Telegram alert if
+// configured, and returns the original causal error. Failure recording and
+// alerting are deliberately outside the publication transaction.
 func (s *Syncer) fail(_ context.Context, err error) error {
 	log.Printf("sync failed: %v", err)
 	// The caller's context is often the one that timed out. Use a short,
@@ -109,8 +106,8 @@ func (s *Syncer) fail(_ context.Context, err error) error {
 	// chance to be recorded after an upstream timeout or cancellation.
 	failureCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if markErr := s.Store.SyncState().MarkFailed(failureCtx, err); markErr != nil {
-		log.Printf("mark failed: %v", markErr)
+	if markErr := s.Store.State().MarkFailed(failureCtx, err); markErr != nil {
+		log.Printf("mark failed attempt: %v", markErr)
 	}
 	message := fmt.Sprintf("riftapi sync failed: %v", err)
 	if len(message) > 4000 {

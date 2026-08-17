@@ -2,21 +2,54 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/xalevagre7/riftapi/internal/domain"
 	healthcheck "github.com/xalevagre7/riftapi/internal/health"
 )
 
-// SyncMinCardCount is the default minimum number of cards the store must
-// contain for /health to report status "ok". If card_count is below
-// this threshold the status is "degraded" (the sync ran but may have
-// been partial). The API binary can override it per server instance.
+// SyncMinCardCount is the default minimum number of Cards the published
+// Snapshot must contain for /health to report status "ok". A successful
+// publication below this threshold remains degraded/200.
 var SyncMinCardCount = 1100
 
+type snapshotHealthResponse struct {
+	PublishedAt *time.Time `json:"published_at"`
+	CardCount   *int       `json:"card_count"`
+	BuildID     *string    `json:"build_id"`
+}
+
+type attemptHealthResponse struct {
+	AttemptedAt *time.Time        `json:"attempted_at"`
+	Status      domain.SyncStatus `json:"status"`
+	Error       *string           `json:"error"`
+}
+
+func snapshotHealthValue(snapshot *domain.Snapshot) any {
+	if snapshot == nil {
+		return nil
+	}
+	return snapshotHealthResponse{
+		PublishedAt: snapshot.PublishedAt,
+		CardCount:   snapshot.CardCount,
+		BuildID:     snapshot.BuildID,
+	}
+}
+
+func attemptHealthValue(attempt *domain.SyncAttempt) any {
+	if attempt == nil {
+		return nil
+	}
+	return attemptHealthResponse{
+		AttemptedAt: attempt.AttemptedAt,
+		Status:      attempt.Status,
+		Error:       attempt.Error,
+	}
+}
+
 // root handles GET /. It returns a tiny JSON page describing the API
-// and including the Riot "Legal Jibber Jabber" attribution that
-// ADR-0001 and the implementation plan require on any player-facing
-// surface.
+// and including the Riot "Legal Jibber Jabber" attribution that ADR-0001
+// requires on any player-facing surface.
 func (s *Server) root(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":     "riftapi",
@@ -29,64 +62,44 @@ func (s *Server) root(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// health handles GET /health. It returns a tri-state status:
-//
-//   - "ok" (200)       — last sync succeeded and card_count >=
-//     the configured card-count threshold
-//   - "degraded" (200) — no sync has run yet, or the last sync
-//     succeeded but card_count is below the configured threshold
-//   - "error" (503)    — last sync failed or the store is unreachable
-//
-// ok and degraded both return 200 so Docker's healthcheck keeps the
-// container up; degraded includes "degraded": true for monitoring.
+// health handles GET /health. It retains top-level status and degraded fields
+// while grouping publication and attempt facts under nullable nested objects.
+// A failed latest attempt is error/503 even when the prior Snapshot remains
+// available and readable.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	// Read both values from one transaction so a snapshot commit cannot
-	// produce a mixed card count and sync state in the same response.
-	cardCount, state, err := s.store.HealthSnapshot(r.Context())
+	state, err := s.store.HealthSnapshot(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status": "error",
-			"error":  err.Error(),
+			"status":       "error",
+			"degraded":     false,
+			"snapshot":     nil,
+			"last_attempt": nil,
+			"error":        err.Error(),
 		})
 		return
 	}
 
-	// 3. Determine the tri-state.
-	var (
-		status     string
-		httpStatus int
-		degraded   bool
-	)
-
+	status := "degraded"
+	httpStatus := http.StatusOK
+	degraded := true
 	switch {
-	case healthcheck.IsHealthy(state, cardCount, s.syncMinCardCount):
-		status = "ok"
-		httpStatus = http.StatusOK
+	case state.LastAttempt != nil && state.LastAttempt.Status == domain.SyncStatusFailed:
+		status = "error"
+		httpStatus = http.StatusServiceUnavailable
 		degraded = false
-	case state.LastStatus == domain.SyncStatusOK:
-		// Sync succeeded but card count is below threshold.
-		status = "degraded"
-		httpStatus = http.StatusOK
-		degraded = true
-	case state.LastStatus == "":
-		// No sync has run yet — bootstrapped row with zero values.
-		status = "degraded"
-		httpStatus = http.StatusOK
-		degraded = true
-	default:
-		// LastStatus == "failed" or an unexpected value.
+	case healthcheck.IsHealthy(state.Snapshot, state.LastAttempt, s.syncMinCardCount):
+		status = "ok"
+		degraded = false
+	case state.LastAttempt != nil && state.LastAttempt.Status != "" && state.LastAttempt.Status != domain.SyncStatusOK:
 		status = "error"
 		httpStatus = http.StatusServiceUnavailable
 		degraded = false
 	}
 
 	writeJSON(w, httpStatus, map[string]any{
-		"status":                status,
-		"degraded":              degraded,
-		"card_count":            cardCount,
-		"last_sync_at":          state.LastSyncAt,
-		"last_sync_input_count": state.LastSyncInputCount,
-		"last_status":           string(state.LastStatus),
-		"last_error":            state.LastError,
+		"status":       status,
+		"degraded":     degraded,
+		"snapshot":     snapshotHealthValue(state.Snapshot),
+		"last_attempt": attemptHealthValue(state.LastAttempt),
 	})
 }

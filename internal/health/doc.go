@@ -1,10 +1,10 @@
-// Package health owns shared sync-health decisions and the Telegram alert
-// path that fires when a sync fails.
+// Package health owns shared Gallery Snapshot health decisions and the
+// Telegram alert path that fires when a Sync Attempt fails.
 //
 // Two entry points:
 //
-//   - check.go — decides whether a sync state and card count satisfy the
-//     API's configured health threshold.
+//   - check.go — decides whether a published Snapshot and latest Sync Attempt satisfy
+//     the API's configured health threshold.
 //   - alert.go — sends a one-line message to a Telegram chat when the
 //     sync job's health check fails. The bot token and chat
 //     id are read from the environment; the alert is a

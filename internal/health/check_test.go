@@ -8,23 +8,24 @@ import (
 )
 
 func TestIsHealthy(t *testing.T) {
+	count := func(n int) *int { return &n }
 	tests := []struct {
-		name      string
-		state     *domain.SyncState
-		cardCount int
-		minimum   int
-		want      bool
+		name     string
+		snapshot *domain.Snapshot
+		attempt  *domain.SyncAttempt
+		minimum  int
+		want     bool
 	}{
-		{name: "nil state", cardCount: 10, minimum: 1},
-		{name: "failed state", state: &domain.SyncState{LastStatus: domain.SyncStatusFailed}, cardCount: 10, minimum: 1},
-		{name: "below threshold", state: &domain.SyncState{LastStatus: domain.SyncStatusOK}, cardCount: 9, minimum: 10},
-		{name: "at threshold", state: &domain.SyncState{LastStatus: domain.SyncStatusOK}, cardCount: 10, minimum: 10, want: true},
-		{name: "zero threshold", state: &domain.SyncState{LastStatus: domain.SyncStatusOK}, cardCount: 0, want: true},
+		{name: "nil snapshot", attempt: &domain.SyncAttempt{Status: domain.SyncStatusOK}, minimum: 1},
+		{name: "nil attempt", snapshot: &domain.Snapshot{CardCount: count(10)}, minimum: 1},
+		{name: "failed attempt", snapshot: &domain.Snapshot{CardCount: count(10)}, attempt: &domain.SyncAttempt{Status: domain.SyncStatusFailed}, minimum: 1},
+		{name: "below threshold", snapshot: &domain.Snapshot{CardCount: count(9)}, attempt: &domain.SyncAttempt{Status: domain.SyncStatusOK}, minimum: 10},
+		{name: "at threshold", snapshot: &domain.Snapshot{CardCount: count(10)}, attempt: &domain.SyncAttempt{Status: domain.SyncStatusOK}, minimum: 10, want: true},
+		{name: "zero threshold", snapshot: &domain.Snapshot{CardCount: count(0)}, attempt: &domain.SyncAttempt{Status: domain.SyncStatusOK}, want: true},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := health.IsHealthy(tt.state, tt.cardCount, tt.minimum); got != tt.want {
+			if got := health.IsHealthy(tt.snapshot, tt.attempt, tt.minimum); got != tt.want {
 				t.Fatalf("IsHealthy() = %v, want %v", got, tt.want)
 			}
 		})

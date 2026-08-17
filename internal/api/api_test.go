@@ -74,6 +74,26 @@ func seedStore(t *testing.T) *store.Store {
 	return st
 }
 
+func seedPublishedSnapshot(t *testing.T, st *store.Store, cardCount int, buildID string) {
+	t.Helper()
+	var build any
+	if buildID != "" {
+		build = buildID
+	}
+	if _, err := st.DB().ExecContext(context.Background(), `
+		UPDATE sync_state
+		SET published_at = CURRENT_TIMESTAMP,
+		    published_card_count = ?,
+		    published_build_id = ?,
+		    last_attempt_at = CURRENT_TIMESTAMP,
+		    last_attempt_status = 'ok',
+		    last_attempt_error = NULL
+		WHERE id = 1
+	`, cardCount, build); err != nil {
+		t.Fatalf("seed snapshot state: %v", err)
+	}
+}
+
 // buildCardRow returns a CardRow with a valid card-data-shaped
 // payload for a sample card.
 func buildCardRow(t *testing.T, c sampleCard) store.CardRow {
@@ -252,88 +272,116 @@ func TestCORS_HandlesPreflight(t *testing.T) {
 
 // --- GET /health -----------------------------------------------------------
 
-func TestHealth_200OnOK(t *testing.T) {
-	api.SyncMinCardCount = 1 // so 4 seeded cards exceed the threshold
+func TestHealth_200OnSuccessfulPublication(t *testing.T) {
+	api.SyncMinCardCount = 1
 	st := seedStore(t)
-	if err := st.SyncState().MarkOK(context.Background(), 4, ""); err != nil {
-		t.Fatal(err)
-	}
-	srv := api.NewServer(st)
-	rr := do(t, srv, "/health")
+	seedPublishedSnapshot(t, st, 4, "build-health")
+	rr := do(t, api.NewServer(st), "/health")
 	if rr.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", rr.Code)
 	}
 	var body map[string]any
 	_ = json.NewDecoder(rr.Body).Decode(&body)
-	if body["status"] != "ok" {
-		t.Errorf("body.status = %v, want ok", body["status"])
+	if body["status"] != "ok" || body["degraded"] != false {
+		t.Fatalf("top-level health = %v, want ok/false", body)
 	}
-	if body["degraded"] != false {
-		t.Errorf("body.degraded = %v, want false", body["degraded"])
+	snapshot, ok := body["snapshot"].(map[string]any)
+	if !ok || snapshot["card_count"].(float64) != 4 || snapshot["build_id"] != "build-health" {
+		t.Fatalf("snapshot = %v, want nested publication metadata", body["snapshot"])
 	}
-	if body["last_sync_input_count"].(float64) != 4 {
-		t.Errorf("body.last_sync_input_count = %v, want 4", body["last_sync_input_count"])
+	attempt, ok := body["last_attempt"].(map[string]any)
+	if !ok || attempt["status"] != "ok" || attempt["error"] != nil {
+		t.Fatalf("last_attempt = %v, want successful attempt with null error", body["last_attempt"])
 	}
-	if body["card_count"].(float64) != 4 {
-		t.Errorf("body.card_count = %v, want 4", body["card_count"])
+	for _, field := range []string{"last_sync_at", "last_sync_input_count", "last_status", "last_error", "card_count"} {
+		if _, exists := body[field]; exists {
+			t.Errorf("obsolete health field %q is still present", field)
+		}
 	}
 }
 
-func TestHealth_503OnFailedSync(t *testing.T) {
+func TestHealth_503OnFailedAttemptKeepsPriorSnapshot(t *testing.T) {
 	api.SyncMinCardCount = 1
 	st := seedStore(t)
-	if err := st.SyncState().MarkFailed(context.Background(), errors.New("upstream 503")); err != nil {
+	seedPublishedSnapshot(t, st, 4, "prior-build")
+	if err := st.State().MarkFailed(context.Background(), errors.New("upstream 503")); err != nil {
 		t.Fatal(err)
 	}
-	srv := api.NewServer(st)
-	rr := do(t, srv, "/health")
+	rr := do(t, api.NewServer(st), "/health")
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", rr.Code)
 	}
 	var body map[string]any
 	_ = json.NewDecoder(rr.Body).Decode(&body)
-	if body["status"] != "error" {
-		t.Errorf("body.status = %v, want error", body["status"])
+	if body["status"] != "error" || body["degraded"] != false {
+		t.Fatalf("top-level health = %v, want error/false", body)
+	}
+	snapshot := body["snapshot"].(map[string]any)
+	if snapshot["card_count"].(float64) != 4 || snapshot["build_id"] != "prior-build" {
+		t.Errorf("snapshot = %v, want prior publication", snapshot)
+	}
+	attempt := body["last_attempt"].(map[string]any)
+	if attempt["status"] != "failed" || attempt["error"] != "upstream 503" {
+		t.Errorf("last_attempt = %v, want failure", attempt)
 	}
 }
 
-func TestHealth_DegradedOnNoSync(t *testing.T) {
-	// Fresh server with no sync at all — should be degraded (200),
-	// not error (503), so Docker's healthcheck keeps the container up.
+func TestHealth_DegradedOnNoSnapshotOrAttempt(t *testing.T) {
 	api.SyncMinCardCount = 1
-	srv := api.NewServer(newTestStore(t))
-	rr := do(t, srv, "/health")
+	rr := do(t, api.NewServer(newTestStore(t)), "/health")
 	if rr.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200 (degraded, not error)", rr.Code)
+		t.Errorf("status = %d, want 200 (degraded)", rr.Code)
 	}
 	var body map[string]any
 	_ = json.NewDecoder(rr.Body).Decode(&body)
-	if body["status"] != "degraded" {
-		t.Errorf("body.status = %v, want degraded", body["status"])
-	}
-	if body["degraded"] != true {
-		t.Errorf("body.degraded = %v, want true", body["degraded"])
+	if body["status"] != "degraded" || body["degraded"] != true || body["snapshot"] != nil || body["last_attempt"] != nil {
+		t.Errorf("health = %v, want degraded with null nested objects", body)
 	}
 }
 
-func TestHealth_DegradedWhenCardCountBelowThreshold(t *testing.T) {
-	api.SyncMinCardCount = 1000 // threshold higher than the 4 seeded cards
+func TestHealth_DegradedWhenSnapshotCountBelowThreshold(t *testing.T) {
+	api.SyncMinCardCount = 1000
 	st := seedStore(t)
-	if err := st.SyncState().MarkOK(context.Background(), 4, ""); err != nil {
+	seedPublishedSnapshot(t, st, 4, "small-build")
+	rr := do(t, api.NewServer(st), "/health")
+	if rr.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200 (degraded)", rr.Code)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(rr.Body).Decode(&body)
+	if body["status"] != "degraded" || body["degraded"] != true {
+		t.Errorf("health = %v, want degraded", body)
+	}
+}
+
+func TestHealth_StoreReadFailure(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	srv := api.NewServer(st)
-	rr := do(t, srv, "/health")
-	if rr.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200 (degraded, not error)", rr.Code)
+	rr := do(t, api.NewServer(st), "/health")
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", rr.Code)
 	}
 	var body map[string]any
 	_ = json.NewDecoder(rr.Body).Decode(&body)
-	if body["status"] != "degraded" {
-		t.Errorf("body.status = %v, want degraded", body["status"])
+	if body["status"] != "error" || body["degraded"] != false {
+		t.Errorf("health = %v, want error/false", body)
 	}
-	if body["degraded"] != true {
-		t.Errorf("body.degraded = %v, want true", body["degraded"])
+}
+
+func TestHealth_NullableMigratedPublicationFields(t *testing.T) {
+	api.SyncMinCardCount = 1
+	st := seedStore(t)
+	if _, err := st.DB().ExecContext(context.Background(), `UPDATE sync_state SET published_card_count = 4, last_attempt_at = CURRENT_TIMESTAMP, last_attempt_status = 'ok' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	rr := do(t, api.NewServer(st), "/health")
+	_ = json.NewDecoder(rr.Body).Decode(&body)
+	snapshot := body["snapshot"].(map[string]any)
+	if snapshot["card_count"].(float64) != 4 || snapshot["published_at"] != nil || snapshot["build_id"] != nil {
+		t.Errorf("snapshot = %v, want nullable migrated fields", snapshot)
 	}
 }
 

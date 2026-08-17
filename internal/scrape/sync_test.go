@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/xalevagre7/riftapi/internal/domain"
 	"github.com/xalevagre7/riftapi/internal/health"
 	"github.com/xalevagre7/riftapi/internal/scrape"
 	"github.com/xalevagre7/riftapi/internal/store"
@@ -52,6 +53,24 @@ func (s *recordingSender) messages() []string {
 	out := make([]string, len(s.msgs))
 	copy(out, s.msgs)
 	return out
+}
+
+func stateSnapshotOK(state *domain.HealthState, cardCount int, buildID string) bool {
+	if state == nil || state.Snapshot == nil || state.Snapshot.CardCount == nil ||
+		*state.Snapshot.CardCount != cardCount || state.LastAttempt == nil ||
+		state.LastAttempt.Status != domain.SyncStatusOK {
+		return false
+	}
+	if buildID == "" {
+		return state.Snapshot.BuildID == nil
+	}
+	return state.Snapshot.BuildID != nil && *state.Snapshot.BuildID == buildID
+}
+
+func stateFailed(state *domain.HealthState, contains string) bool {
+	return state != nil && state.LastAttempt != nil &&
+		state.LastAttempt.Status == domain.SyncStatusFailed &&
+		state.LastAttempt.Error != nil && strings.Contains(*state.LastAttempt.Error, contains)
 }
 
 // upstreamFromFixture serves a saved gallery HTML page at /en-us/card-gallery/.
@@ -131,19 +150,13 @@ func TestSyncer_Run_HappyPath(t *testing.T) {
 		t.Errorf("alt.Name = %q, want one containing 'Mystic Shot'", alt.Name)
 	}
 
-	// 4. sync_state is "ok" with the right card count.
-	state, err := st.SyncState().Get(context.Background())
+	// 4. The published Snapshot and successful latest attempt have metadata.
+	state, err := st.State().Get(context.Background())
 	if err != nil {
-		t.Fatalf("SyncState.Get: %v", err)
+		t.Fatalf("State.Get: %v", err)
 	}
-	if state.LastStatus != "ok" {
-		t.Errorf("LastStatus = %q, want ok", state.LastStatus)
-	}
-	if state.LastSyncInputCount != 2 {
-		t.Errorf("LastSyncInputCount = %d, want 2", state.LastSyncInputCount)
-	}
-	if state.LastBuildID != "test-build" {
-		t.Errorf("LastBuildID = %q, want test-build", state.LastBuildID)
+	if !stateSnapshotOK(state, 2, "test-build") {
+		t.Fatalf("state = %+v, want successful two-card snapshot", state)
 	}
 
 	// 5. No alerts were sent on the success path.
@@ -187,16 +200,13 @@ func TestSyncer_Run_FailsBelowMinCount(t *testing.T) {
 		t.Errorf("error = %v, want one containing 'only 2 cards parsed'", err)
 	}
 
-	// sync_state is "failed" with the error message.
-	state, err := st.SyncState().Get(context.Background())
+	// The failed attempt is recorded separately from the preserved Snapshot.
+	state, err := st.State().Get(context.Background())
 	if err != nil {
-		t.Fatalf("SyncState.Get: %v", err)
+		t.Fatalf("State.Get: %v", err)
 	}
-	if state.LastStatus != "failed" {
-		t.Errorf("LastStatus = %q, want failed", state.LastStatus)
-	}
-	if !strings.Contains(state.LastError, "only 2 cards parsed") {
-		t.Errorf("LastError = %q, want it to mention the min-count failure", state.LastError)
+	if !stateFailed(state, "only 2 cards parsed") {
+		t.Fatalf("state = %+v, want failed attempt", state)
 	}
 	if count, err := st.Cards().Count(context.Background()); err != nil || count != 1 {
 		t.Errorf("card snapshot after failed sync = count %d, err %v; want old snapshot preserved", count, err)
@@ -252,12 +262,12 @@ func TestSyncer_Run_ToleratesInvalidCardWhenCandidatePasses(t *testing.T) {
 	if _, err := st.Cards().GetByRiftboundID(context.Background(), "old-card"); err == nil {
 		t.Error("old card remains after successful replacement")
 	}
-	state, err := st.SyncState().Get(context.Background())
+	state, err := st.State().Get(context.Background())
 	if err != nil {
-		t.Fatalf("SyncState.Get: %v", err)
+		t.Fatalf("State.Get: %v", err)
 	}
-	if state.LastStatus != "ok" || state.LastSyncInputCount != 1 {
-		t.Errorf("state = %+v, want successful one-card candidate", state)
+	if !stateSnapshotOK(state, 1, "") {
+		t.Fatalf("state = %+v, want successful one-card candidate", state)
 	}
 	if msgs := alert.messages(); len(msgs) != 0 {
 		t.Errorf("expected no alerts for tolerated transform failure, got %v", msgs)
@@ -305,14 +315,14 @@ func TestSyncer_Run_RejectsEmptyCandidateWithoutReplacingSnapshot(t *testing.T) 
 		t.Errorf("old card after empty candidate: %v", err)
 	}
 	if _, err := st.Sets().GetByID(context.Background(), "OLD"); err != nil {
-		t.Errorf("old set after empty candidate: %v", err)
+		t.Fatalf("old set after empty candidate: %v", err)
 	}
-	state, err := st.SyncState().Get(context.Background())
+	state, err := st.State().Get(context.Background())
 	if err != nil {
-		t.Fatalf("SyncState.Get: %v", err)
+		t.Fatalf("State.Get: %v", err)
 	}
-	if state.LastStatus != "failed" || !strings.Contains(state.LastError, "candidate contains no cards") {
-		t.Errorf("state = %+v, want failed empty-candidate attempt", state)
+	if !stateFailed(state, "candidate contains no cards") {
+		t.Fatalf("state = %+v, want failed empty-candidate attempt", state)
 	}
 	if msgs := alert.messages(); len(msgs) != 1 {
 		t.Errorf("expected one alert for empty candidate, got %d: %v", len(msgs), msgs)
@@ -355,14 +365,14 @@ func TestSyncer_Run_RejectsMissingRequiredCardWithoutReplacingSnapshot(t *testin
 		t.Errorf("old card after missing required card: %v", err)
 	}
 	if _, err := st.Sets().GetByID(context.Background(), "OLD"); err != nil {
-		t.Errorf("old set after missing required card: %v", err)
+		t.Fatalf("old set after missing required card: %v", err)
 	}
-	state, err := st.SyncState().Get(context.Background())
+	state, err := st.State().Get(context.Background())
 	if err != nil {
-		t.Fatalf("SyncState.Get: %v", err)
+		t.Fatalf("State.Get: %v", err)
 	}
-	if state.LastStatus != "failed" || !strings.Contains(state.LastError, "required card ogn-required missing") {
-		t.Errorf("state = %+v, want failed missing-required-card attempt", state)
+	if !stateFailed(state, "required card ogn-required missing") {
+		t.Fatalf("state = %+v, want failed missing-required-card attempt", state)
 	}
 	if msgs := alert.messages(); len(msgs) != 1 {
 		t.Errorf("expected one alert for missing required card, got %d: %v", len(msgs), msgs)
@@ -408,14 +418,14 @@ func TestSyncer_Run_RejectsDuplicateRiftboundIDWithoutReplacingSnapshot(t *testi
 		t.Errorf("old card after duplicate candidate: %v", err)
 	}
 	if _, err := st.Sets().GetByID(context.Background(), "OLD"); err != nil {
-		t.Errorf("old set after duplicate candidate: %v", err)
+		t.Fatalf("old set after duplicate candidate: %v", err)
 	}
-	state, err := st.SyncState().Get(context.Background())
+	state, err := st.State().Get(context.Background())
 	if err != nil {
-		t.Fatalf("SyncState.Get: %v", err)
+		t.Fatalf("State.Get: %v", err)
 	}
-	if state.LastStatus != "failed" || !strings.Contains(state.LastError, "duplicate card id") {
-		t.Errorf("state = %+v, want failed duplicate attempt", state)
+	if !stateFailed(state, "duplicate card id") {
+		t.Fatalf("state = %+v, want failed duplicate attempt", state)
 	}
 	if msgs := alert.messages(); len(msgs) != 1 {
 		t.Errorf("expected one alert for duplicate candidate, got %d: %v", len(msgs), msgs)
@@ -499,12 +509,35 @@ func TestSyncer_Run_FailsOnFetchError(t *testing.T) {
 	if !strings.Contains(err.Error(), "fetch") {
 		t.Errorf("error = %v, want one mentioning 'fetch'", err)
 	}
-
-	state, _ := st.SyncState().Get(context.Background())
-	if state.LastStatus != "failed" {
-		t.Errorf("LastStatus = %q, want failed", state.LastStatus)
+	state, _ := st.State().Get(context.Background())
+	if !stateFailed(state, "fetch") {
+		t.Errorf("state = %+v, want failed attempt", state)
 	}
 	if len(alert.messages()) != 1 {
 		t.Errorf("expected 1 alert, got %d", len(alert.messages()))
+	}
+}
+
+func TestSyncer_Run_PreservesCausalErrorWhenFailureRecordingFails(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(upstream.Close)
+	st := newTestStore(t)
+	alert := &recordingSender{}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	syn := &scrape.Syncer{
+		Store:  st,
+		Client: scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test", MaxRetries: 0}),
+		Alert:  alert,
+	}
+	err := syn.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "fetch") {
+		t.Fatalf("error = %v, want original fetch error", err)
+	}
+	if len(alert.messages()) != 1 {
+		t.Fatalf("alerts = %d, want one alert despite recording failure", len(alert.messages()))
 	}
 }

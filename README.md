@@ -17,7 +17,7 @@ The JSON shape is the natural shape of the data on `playriftbound.com/en-us/card
 | Method | Path | Returns |
 |---|---|---|
 | GET | `/` | API info, Legal Jibber Jabber attribution. |
-| GET | `/health` | 200 when the store is reachable (healthy or degraded), 503 after a failed sync or store error. |
+| GET | `/health` | 200 when the store is reachable (healthy or degraded), 503 after a failed Sync Attempt or store error; response separates `snapshot` and `last_attempt`. |
 | GET | `/cards` | Paginated, sortable (`name`, `collector_number`, `set_id`), filterable by `set_id`. |
 | GET | `/cards/{id}` | Lookup by `riftbound_id` (e.g. `ogn-011`). |
 | GET | `/cards/name?fuzzy=X` / `?exact=X` | Name search. |
@@ -38,12 +38,12 @@ CORS is open by default.
 ## What's in the box
 
 - `cmd/riftapi` — the read-only HTTP API server.
-- `cmd/riftapi-scraper` — the scraper; pulls `__NEXT_DATA__` from `playriftbound.com/en-us/card-gallery/`, transforms it into the card data shape, and replaces the SQLite snapshot in a single transaction.
+- `cmd/riftapi-scraper` — the scraper; pulls `__NEXT_DATA__` from `playriftbound.com/en-us/card-gallery/`, transforms it into the card data shape, and replaces the Gallery Snapshot atomically while recording the latest Sync Attempt.
 - `internal/api` — HTTP handlers, one per endpoint. CORS middleware.
 - `internal/scrape` — upstream HTTP client (with retry/backoff), `__NEXT_DATA__` parser, gallery → card-data transformer (TDD), syncer.
-- `internal/store` — SQLite repository (WAL mode, transactional `SyncSnapshot`).
-- `internal/health` — shared sync-health predicate and Telegram alert sender.
-- `internal/domain` — Card, Set, Index types.
+- `internal/store` — SQLite repository (WAL mode, transactional `SyncSnapshot` and split Snapshot/Sync Attempt state).
+- `internal/health` — shared Snapshot health predicate and Telegram alert sender.
+- `internal/domain` — Card, Set, Snapshot, Sync Attempt, and Index types.
 - `internal/config` — env-var loader.
 - `deploy/` — example ops files: systemd units, a Caddyfile, a backup script. **These are starting points**, not the only way to deploy. See [deploy/README.md](deploy/README.md).
 

@@ -118,32 +118,28 @@ func (s *Store) Cards() *CardRepo { return NewCardRepo(s.db) }
 // Sets returns a SetRepo bound to this store's database.
 func (s *Store) Sets() *SetRepo { return NewSetRepo(s.db) }
 
-// SyncState returns a SyncStateRepo bound to this store's database.
-func (s *Store) SyncState() *SyncStateRepo { return NewSyncStateRepo(s.db) }
+// State returns a repository for the singleton published Snapshot and latest
+// Sync Attempt metadata.
+func (s *Store) State() *StateRepo { return NewStateRepo(s.db) }
 
-// HealthSnapshot reads the card count and sync state from one SQLite read
-// transaction. This prevents /health from combining the old card count with
-// the new sync state (or vice versa) while a scraper commits a snapshot.
-func (s *Store) HealthSnapshot(ctx context.Context) (int, *domain.SyncState, error) {
+// HealthSnapshot reads the published Snapshot and latest Sync Attempt from one
+// SQLite read transaction. This prevents /health from combining metadata from
+// different committed states while a scraper publishes a Snapshot.
+func (s *Store) HealthSnapshot(ctx context.Context) (*domain.HealthState, error) {
 	if s == nil || s.db == nil {
-		return 0, nil, fmt.Errorf("store is not open")
+		return nil, fmt.Errorf("store is not open")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, nil, fmt.Errorf("begin health read tx: %w", err)
+		return nil, fmt.Errorf("begin health read tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	var cardCount int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM cards`).Scan(&cardCount); err != nil {
-		return 0, nil, err
-	}
-	state, err := getSyncState(ctx, tx)
+	state, err := getHealthState(ctx, tx)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, nil, fmt.Errorf("commit health read tx: %w", err)
+		return nil, fmt.Errorf("commit health read tx: %w", err)
 	}
-	return cardCount, state, nil
+	return state, nil
 }

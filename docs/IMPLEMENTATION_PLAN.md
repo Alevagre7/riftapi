@@ -63,7 +63,7 @@ This plan is **dependency-ordered**: each phase produces something runnable and 
 
 ## Phase 1 — Data layer
 
-**Goal**: a SQLite database that holds a Card Snapshot, the Sets it references, and the last sync state. Schema is migration-friendly.
+**Goal**: a SQLite database that holds the published Gallery Snapshot, the Sets it references, and the latest Sync Attempt. Schema is migration-friendly.
 
 **What you build**:
 - [ ] `internal/store/migrations/` with forward-only SQL migrations. Use a tiny home-grown migrator (run on startup) or `golang-migrate/migrate` if you prefer the lib.
@@ -90,24 +90,22 @@ This plan is **dependency-ordered**: each phase produces something runnable and 
     card_count INTEGER NOT NULL
   );
 
-  -- sync state (one row, holds the latest snapshot metadata)
+  -- singleton metadata for the published Gallery Snapshot and latest Sync Attempt
   CREATE TABLE sync_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    last_sync_at TIMESTAMP,
-    last_status TEXT,                -- 'ok' | 'failed'
-    last_card_count INTEGER,
-    last_build_id TEXT,              -- from upstream (if discoverable)
-    last_error TEXT
+    published_at TIMESTAMP,
+    published_card_count INTEGER,
+    published_build_id TEXT,
+    last_attempt_at TIMESTAMP,
+    last_attempt_status TEXT,       -- 'ok' | 'failed'
+    last_attempt_error TEXT
   );
   INSERT INTO sync_state (id) VALUES (1);
-  ```
 - [ ] **Storage decision**: store the *full* card data as a JSON blob in `payload` plus a few denormalised columns (`riftbound_id`, `name`, `set_id`, `collector_number`) for indexing. JSON keeps the row ~1 KB and lets the API surface evolve without migrations.
 - [ ] **WAL mode** on every connection: `PRAGMA journal_mode=WAL;` and `PRAGMA synchronous=NORMAL;`. Allows concurrent reads during sync writes.
-- [ ] Repository interface in `internal/store/` (e.g. `CardRepo`, `SetRepo`, `SyncRepo`) with concrete SQLite impls.
+- [ ] Repository access in `internal/store/` (concrete Card, Set, and split Snapshot/Sync Attempt state repositories).
 - [ ] Connection management: one `*sql.DB` per process, opened on startup, never closed until shutdown.
-- [ ] **Atomic snapshot** helper used by the scraper: replace cards, sets,
-  and the successful sync state in one SQLite transaction. Failed
-  validation leaves the previous snapshot untouched.
+- [ ] **Atomic Snapshot** helper used by the scraper: replace Cards, Sets, published metadata, and successful attempt metadata in one SQLite transaction. Failed validation leaves the previous Snapshot untouched.
 
 **Verify**:
 - `go test ./internal/store/...` exercises insert/read/indexes.
@@ -149,11 +147,8 @@ This plan is **dependency-ordered**: each phase produces something runnable and 
   - `metadata.clean_name` ← lowercased, punctuation-stripped `name`.
   - `metadata.updated_on` ← `null` (not available from upstream).
   - `tcgplayer_id` ← `null`.
-- [ ] `internal/scrape/sync.go` — orchestrate: fetch → parse → transform → validate → atomically replace the snapshot and update `sync_state`.
-- [ ] **Health check at the end of sync** (this is half of decision 10):
-  - Card count must be ≥ 1100 (well below the expected ~1178 but loud if upstream returns a near-empty response).
-  - A known sample of card IDs must resolve: `ogn-011`, `unl-001`, `sfd-001`, `ven-001`. If any of these are missing, fail.
-  - On failure, leave the previous snapshot untouched and update `sync_state` with `last_status = 'failed'`, `last_error` populated.
+- [ ] `internal/scrape/sync.go` — orchestrate: fetch → parse → transform → validate → atomically replace the Snapshot and record the latest Sync Attempt.
+  - On failure, leave the previous Snapshot untouched and update only `last_attempt_*`; publication metadata remains unchanged.
 - [ ] `cmd/riftapi-scraper/main.go` — entry point: load config, run the sync, exit non-zero on failure.
 
 **Verify**:
@@ -172,15 +167,11 @@ This plan is **dependency-ordered**: each phase produces something runnable and 
 
 ## Phase 3 — `/health` + Telegram alert
 
-**Goal**: the API exposes a `/health` endpoint that returns the last sync's status, and the sync job sends a Telegram message to the maintainer when a sync fails.
+**Goal**: the API exposes a `/health` endpoint with separate published-Snapshot and latest-attempt metadata, and the sync job sends a Telegram message when a Sync Attempt fails.
 
 **What you build**:
-- [ ] `internal/health/check.go` — hold shared sync-health decisions.
-- [ ] `internal/api/health.go` — `GET /health` handler with `ok`/`degraded` (200) and failed/unreachable (`503`) states.
-- [ ] `internal/health/alert.go` — Telegram alert sender. Uses `TELEGRAM_BOT_TOKEN` + `ADMIN_CHAT_ID` env vars to call `https://api.telegram.org/bot<token>/sendMessage`. One-line message: `"riftapi sync failed: <error>"`. No retry — if Telegram is down, the next sync will alert again.
-- [ ] Wire into `cmd/riftapi-scraper/main.go`: after a failed sync, call the alert sender.
-- [ ] **Critical**: the alert sender is the *only* code path that uses `TELEGRAM_BOT_TOKEN`. The token is read in the sync binary, never the API binary. This keeps the read-only API free of write-capable secrets.
-- [ ] Config: `TELEGRAM_ALERTS_ENABLED` (default `true`). If false, the alert is a no-op even with the token set. Useful for local dev.
+- [ ] `internal/health/check.go` — hold shared Snapshot/Sync Attempt health decisions.
+- [ ] `internal/api/health.go` — `GET /health` handler with nested nullable `snapshot` and `last_attempt` objects plus top-level status/degraded.
 
 **Verify**:
 - `go test ./internal/health/...` with a mocked Telegram client (or a fake HTTP server that records the POST).
@@ -290,13 +281,12 @@ and run its own command checklist.
 - [ ] Backup: cron-driven `sqlite3 riftapi.db ".backup /backups/riftapi-$(date +%F).db"` to a mounted volume. 7 days retention, then prune.
 - [ ] Log rotation: journald defaults are fine; add a `SystemMaxUse=200M` in `/etc/systemd/journald.conf` if you care.
 - [ ] Disk monitoring: a tiny cron that alerts if `/data` is < 1 GB free (the SQLite file is ~30 MB but you'll want headroom).
-- [ ] A `docs/RUNBOOK.md` documenting: how to flip the sync toggle, how to read the last sync status, how to re-run a failed sync, how to restore from a backup, how to rotate the Telegram token.
+- [ ] A `docs/RUNBOOK.md` documenting how to flip the sync toggle, read the split Snapshot and latest Sync Attempt status, re-run a failed attempt, restore from a backup, and rotate the Telegram token.
 
 **Verify**:
 - Manually disable/enable the timer with `systemctl stop riftapi-scraper.timer` and confirm the next scheduled run is skipped.
 - Replay a saved `testdata/gallery/` HTML through the sync binary end-to-end and confirm the resulting DB matches what the live scrape produces.
 - Disaster drill: drop the DB, restore from the latest backup, confirm the API serves the restored data.
-
 **Implements decisions**: 7, 8, 10 (all in production).
 
 ---

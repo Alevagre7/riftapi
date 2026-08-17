@@ -18,9 +18,9 @@ type sqlExecer interface {
 }
 
 // SnapshotMetadata contains the upstream metadata that accompanies a
-// successful Gallery Snapshot publication. The committed Card count is
-// derived from the Cards passed to SyncSnapshot rather than accepted from a
-// caller, so it cannot disagree with the rows that are stored.
+// successful Gallery Snapshot publication. The committed Card count and
+// publication time are derived inside the transaction, so they cannot
+// disagree with the rows that are stored.
 type SnapshotMetadata struct {
 	BuildID string
 }
@@ -122,10 +122,10 @@ func replaceSets(ctx context.Context, execer sqlExecer, rows []SetRow) error {
 // construction stay inside the store. A non-empty Card collection with no
 // duplicate Riftbound IDs is required before any transaction begins.
 //
-// Cards, Sets, and successful sync metadata are committed together. If any
-// write fails, the transaction is rolled back and the previous publication
-// remains readable. Failed runs should call SyncState().MarkFailed
-// separately, after this transaction has rolled back.
+// Cards, Sets, and successful Snapshot plus Sync Attempt metadata are
+// committed together. If any write fails, the transaction is rolled back and
+// the previous publication remains readable. Failed runs should call
+// State().MarkFailed separately, after this transaction has rolled back.
 func (s *Store) SyncSnapshot(ctx context.Context, cards []*domain.Card, sets []*domain.Set, metadata SnapshotMetadata) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("store is not open")
@@ -147,11 +147,39 @@ func (s *Store) SyncSnapshot(ctx context.Context, cards []*domain.Card, sets []*
 	if err := replaceSets(ctx, tx, setRows); err != nil {
 		return fmt.Errorf("replace sets: %w", err)
 	}
-	if err := markSyncOK(ctx, tx, len(cardRows), metadata.BuildID); err != nil {
-		return fmt.Errorf("mark snapshot ok: %w", err)
+	if err := markSnapshotAndAttemptOK(ctx, tx, len(cardRows), metadata.BuildID); err != nil {
+		return fmt.Errorf("mark snapshot and attempt ok: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit snapshot: %w", err)
+	}
+	return nil
+}
+
+func markSnapshotAndAttemptOK(ctx context.Context, execer sqlExecer, cardCount int, buildID string) error {
+	var publishedBuild sql.NullString
+	if buildID != "" {
+		publishedBuild = sql.NullString{String: buildID, Valid: true}
+	}
+	res, err := execer.ExecContext(ctx, `
+		UPDATE sync_state
+		SET published_at = CURRENT_TIMESTAMP,
+		    published_card_count = ?,
+		    published_build_id = ?,
+		    last_attempt_at = CURRENT_TIMESTAMP,
+		    last_attempt_status = ?,
+		    last_attempt_error = NULL
+		WHERE id = 1
+	`, cardCount, publishedBuild, string(domain.SyncStatusOK))
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("expected 1 row updated, got %d (state bootstrap row missing?)", n)
 	}
 	return nil
 }
@@ -214,28 +242,4 @@ func snapshotRows(cards []*domain.Card, sets []*domain.Set) ([]CardRow, []SetRow
 		})
 	}
 	return cardRows, setRows, nil
-}
-
-func markSyncOK(ctx context.Context, execer sqlExecer, cardCount int, buildID string) error {
-	var lastBuild sql.NullString
-	if buildID != "" {
-		lastBuild = sql.NullString{String: buildID, Valid: true}
-	}
-	res, err := execer.ExecContext(ctx, `
-		UPDATE sync_state
-		SET last_sync_at = CURRENT_TIMESTAMP, last_status = ?,
-		    last_card_count = ?, last_build_id = ?, last_error = NULL
-		WHERE id = 1
-	`, string(domain.SyncStatusOK), cardCount, lastBuild)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return fmt.Errorf("expected 1 row updated, got %d (sync_state bootstrap row missing?)", n)
-	}
-	return nil
 }

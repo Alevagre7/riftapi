@@ -60,8 +60,11 @@ separation as an API service and a scheduled scraper job.
 
 ## Health checks
 
-The API image can be checked with `riftapi --healthcheck`, which
-probes the local `/health` endpoint and exits 0/1 accordingly. The
-same approach works in any other environment: have your supervisor
-(Docker, Kubernetes, systemd) periodically run that command (or
-`curl --fail http://localhost:8080/health`) and restart on failure.
+The API image can be checked with `riftapi --healthcheck`, which probes the
+local `/health` endpoint and exits 0/1 accordingly. The response keeps
+top-level `status` and `degraded`, with nullable nested `snapshot` publication
+metadata and `last_attempt` metadata. A failed latest attempt is HTTP 503 even
+when the prior Snapshot remains readable. The same approach works in any
+other environment: have your supervisor (Docker, Kubernetes, systemd)
+periodically run that command (or `curl --fail http://localhost:8080/health`)
+and restart on failure.
