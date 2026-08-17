@@ -3,9 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/xalevagre7/riftapi/internal/domain"
 )
@@ -15,6 +15,14 @@ import (
 // the full-snapshot transaction share exactly the same SQL.
 type sqlExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// SnapshotMetadata contains the upstream metadata that accompanies a
+// successful Gallery Snapshot publication. The committed Card count is
+// derived from the Cards passed to SyncSnapshot rather than accepted from a
+// caller, so it cannot disagree with the rows that are stored.
+type SnapshotMetadata struct {
+	BuildID string
 }
 
 const setUpsertSQL = `
@@ -109,27 +117,37 @@ func replaceSets(ctx context.Context, execer sqlExecer, rows []SetRow) error {
 	return nil
 }
 
-// SyncSnapshot atomically replaces cards and sets and records a successful
-// sync state. If any write fails, the old cards, sets, and success state stay
-// together. Failed runs should call SyncState().MarkFailed separately, after
-// this transaction has rolled back.
-func (s *Store) SyncSnapshot(ctx context.Context, cards []CardRow, sets []SetRow, inputCount int, buildID string) error {
+// SyncSnapshot atomically publishes a complete Gallery Snapshot. Domain
+// Cards and Sets cross this seam; JSON encoding and denormalised row
+// construction stay inside the store. A non-empty Card collection with no
+// duplicate Riftbound IDs is required before any transaction begins.
+//
+// Cards, Sets, and successful sync metadata are committed together. If any
+// write fails, the transaction is rolled back and the previous publication
+// remains readable. Failed runs should call SyncState().MarkFailed
+// separately, after this transaction has rolled back.
+func (s *Store) SyncSnapshot(ctx context.Context, cards []*domain.Card, sets []*domain.Set, metadata SnapshotMetadata) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("store is not open")
 	}
+	cardRows, setRows, err := snapshotRows(cards, sets)
+	if err != nil {
+		return err
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin snapshot tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := replaceCards(ctx, tx, cards); err != nil {
+	if err := replaceCards(ctx, tx, cardRows); err != nil {
 		return fmt.Errorf("replace cards: %w", err)
 	}
-	if err := replaceSets(ctx, tx, sets); err != nil {
+	if err := replaceSets(ctx, tx, setRows); err != nil {
 		return fmt.Errorf("replace sets: %w", err)
 	}
-	if err := markSyncOK(ctx, tx, inputCount, buildID); err != nil {
+	if err := markSyncOK(ctx, tx, len(cardRows), metadata.BuildID); err != nil {
 		return fmt.Errorf("mark snapshot ok: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -138,12 +156,86 @@ func (s *Store) SyncSnapshot(ctx context.Context, cards []CardRow, sets []SetRow
 	return nil
 }
 
-func markSyncOK(ctx context.Context, execer sqlExecer, inputCount int, buildID string) error {
-	now := time.Now().UTC()
-	return updateSyncState(ctx, execer, &domain.SyncState{
-		LastSyncAt:         &now,
-		LastStatus:         domain.SyncStatusOK,
-		LastSyncInputCount: inputCount,
-		LastBuildID:        buildID,
-	})
+// snapshotRows validates the domain publication and converts it to the
+// denormalised rows owned by the SQLite store. It performs no database work,
+// so rejected input cannot partially mutate a publication.
+func snapshotRows(cards []*domain.Card, sets []*domain.Set) ([]CardRow, []SetRow, error) {
+	if len(cards) == 0 {
+		return nil, nil, fmt.Errorf("snapshot contains no cards")
+	}
+
+	cardRows := make([]CardRow, 0, len(cards))
+	seenCards := make(map[string]struct{}, len(cards))
+	for i, card := range cards {
+		if card == nil {
+			return nil, nil, fmt.Errorf("snapshot card %d is nil", i)
+		}
+		id := strings.ToLower(strings.TrimSpace(card.RiftboundID))
+		if id == "" {
+			return nil, nil, fmt.Errorf("snapshot card %d has empty Riftbound ID", i)
+		}
+		if _, exists := seenCards[id]; exists {
+			return nil, nil, fmt.Errorf("duplicate card id %q in snapshot", card.RiftboundID)
+		}
+		seenCards[id] = struct{}{}
+
+		payload, err := json.Marshal(card)
+		if err != nil {
+			return nil, nil, fmt.Errorf("encode card %s: %w", card.RiftboundID, err)
+		}
+		cardRows = append(cardRows, CardRow{
+			RiftboundID:     card.RiftboundID,
+			PublicCode:      card.PublicCode,
+			SetID:           card.Set.SetID,
+			CollectorNumber: card.CollectorNumber,
+			Name:            card.Name,
+			CleanName:       card.Metadata.CleanName,
+			Payload:         payload,
+		})
+	}
+
+	setRows := make([]SetRow, 0, len(sets))
+	for i, set := range sets {
+		if set == nil {
+			return nil, nil, fmt.Errorf("snapshot set %d is nil", i)
+		}
+		payload, err := json.Marshal(set)
+		if err != nil {
+			return nil, nil, fmt.Errorf("encode set %s: %w", set.SetID, err)
+		}
+		cardCount := 0
+		if set.CardCount != nil {
+			cardCount = *set.CardCount
+		}
+		setRows = append(setRows, SetRow{
+			SetID:     set.SetID,
+			CardCount: cardCount,
+			Payload:   payload,
+		})
+	}
+	return cardRows, setRows, nil
+}
+
+func markSyncOK(ctx context.Context, execer sqlExecer, cardCount int, buildID string) error {
+	var lastBuild sql.NullString
+	if buildID != "" {
+		lastBuild = sql.NullString{String: buildID, Valid: true}
+	}
+	res, err := execer.ExecContext(ctx, `
+		UPDATE sync_state
+		SET last_sync_at = CURRENT_TIMESTAMP, last_status = ?,
+		    last_card_count = ?, last_build_id = ?, last_error = NULL
+		WHERE id = 1
+	`, string(domain.SyncStatusOK), cardCount, lastBuild)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("expected 1 row updated, got %d (sync_state bootstrap row missing?)", n)
+	}
+	return nil
 }

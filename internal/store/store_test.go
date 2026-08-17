@@ -81,6 +81,27 @@ func sampleSet(t *testing.T, setID string, count int) (store.SetRow, []byte) {
 	}, payload
 }
 
+func sampleDomainCard(t *testing.T, id, name, setID string, n int) *domain.Card {
+	t.Helper()
+	row, payload := sampleCard(t, id, name, setID, n)
+	var card domain.Card
+	if err := json.Unmarshal(payload, &card); err != nil {
+		t.Fatalf("unmarshal card fixture: %v", err)
+	}
+	card.PublicCode = row.PublicCode
+	return &card
+}
+
+func sampleDomainSet(t *testing.T, setID string, count int) *domain.Set {
+	t.Helper()
+	_, payload := sampleSet(t, setID, count)
+	var set domain.Set
+	if err := json.Unmarshal(payload, &set); err != nil {
+		t.Fatalf("unmarshal set fixture: %v", err)
+	}
+	return &set
+}
+
 // --- Open + WAL ------------------------------------------------------------
 
 func TestOpen_SetsWALMode(t *testing.T) {
@@ -454,63 +475,7 @@ func TestCardRepo_GetRandomCard(t *testing.T) {
 	}
 }
 
-// --- SyncCards (transactional replace) ------------------------------------
-
-func TestCardRepo_SyncCards_ReplacesSet(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	ctx := context.Background()
-
-	// Seed: three cards.
-	seed := []string{"ogn-001", "ogn-002", "ogn-003"}
-	for _, id := range seed {
-		row, _ := sampleCard(t, id, id, "OGN", 0)
-		if err := repo.Upsert(ctx, row); err != nil {
-			t.Fatalf("seed Upsert: %v", err)
-		}
-	}
-
-	// SyncCards with a subset + a new one. The replaced set should
-	// contain exactly the new IDs, no others.
-	newRows := []store.CardRow{}
-	for i, id := range []string{"ogn-002", "ogn-003", "ogn-099"} {
-		row, _ := sampleCard(t, id, id, "OGN", i)
-		newRows = append(newRows, row)
-	}
-	if err := repo.SyncCards(ctx, newRows); err != nil {
-		t.Fatalf("SyncCards: %v", err)
-	}
-
-	got, err := repo.All(ctx)
-	if err != nil {
-		t.Fatalf("All: %v", err)
-	}
-	ids := make([]string, 0, len(got))
-	for _, r := range got {
-		ids = append(ids, r.RiftboundID)
-	}
-	want := []string{"ogn-002", "ogn-003", "ogn-099"}
-	if !slices.Equal(ids, want) {
-		t.Errorf("after SyncCards, ids = %v, want %v", ids, want)
-	}
-}
-
-func TestCardRepo_SyncCards_EmptyClearsStore(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	ctx := context.Background()
-	row, _ := sampleCard(t, "ogn-011", "Abandon", "OGN", 11)
-	if err := repo.Upsert(ctx, row); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	if err := repo.SyncCards(ctx, nil); err != nil {
-		t.Fatalf("SyncCards(nil): %v", err)
-	}
-	if n, _ := repo.Count(ctx); n != 0 {
-		t.Errorf("Count = %d, want 0 after SyncCards(nil)", n)
-	}
-}
-
+// --- Store snapshot publication -------------------------------------------
 func TestStore_SyncSnapshot_ReplacesAllTablesTogether(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
@@ -526,9 +491,9 @@ func TestStore_SyncSnapshot_ReplacesAllTablesTogether(t *testing.T) {
 		t.Fatalf("seed state: %v", err)
 	}
 
-	newCard, _ := sampleCard(t, "unl-001", "New", "UNL", 1)
-	newSet, _ := sampleSet(t, "UNL", 1)
-	if err := s.SyncSnapshot(ctx, []store.CardRow{newCard}, []store.SetRow{newSet}, 1, "new-build"); err != nil {
+	newCard := sampleDomainCard(t, "unl-001", "New", "UNL", 1)
+	newSet := sampleDomainSet(t, "UNL", 1)
+	if err := s.SyncSnapshot(ctx, []*domain.Card{newCard}, []*domain.Set{newSet}, store.SnapshotMetadata{BuildID: "new-build"}); err != nil {
 		t.Fatalf("SyncSnapshot: %v", err)
 	}
 	if _, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); !errors.Is(err, sql.ErrNoRows) {
@@ -540,12 +505,88 @@ func TestStore_SyncSnapshot_ReplacesAllTablesTogether(t *testing.T) {
 	if _, err := s.Cards().GetByRiftboundID(ctx, "unl-001"); err != nil {
 		t.Fatalf("new card lookup: %v", err)
 	}
+	gotSet, err := s.Sets().GetByID(ctx, "UNL")
+	if err != nil {
+		t.Fatalf("new set lookup: %v", err)
+	}
+	if gotSet.CardCount != 1 {
+		t.Errorf("new set card count = %d, want 1", gotSet.CardCount)
+	}
 	state, err := s.SyncState().Get(ctx)
 	if err != nil {
 		t.Fatalf("get state: %v", err)
 	}
-	if state.LastStatus != domain.SyncStatusOK || state.LastBuildID != "new-build" {
+	if state.LastStatus != domain.SyncStatusOK || state.LastBuildID != "new-build" || state.LastSyncInputCount != 1 {
 		t.Fatalf("state = %+v, want successful new snapshot", state)
+	}
+}
+
+func TestStore_SyncSnapshot_RejectsEmptyCardsWithoutMutation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	oldCard, _ := sampleCard(t, "ogn-001", "Old", "OGN", 1)
+	oldSet, _ := sampleSet(t, "OGN", 1)
+	if err := s.Cards().Upsert(ctx, oldCard); err != nil {
+		t.Fatalf("seed card: %v", err)
+	}
+	if err := s.Sets().Upsert(ctx, oldSet); err != nil {
+		t.Fatalf("seed set: %v", err)
+	}
+	if err := s.SyncState().MarkOK(ctx, 1, "old-build"); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	if err := s.SyncSnapshot(ctx, nil, nil, store.SnapshotMetadata{BuildID: "new-build"}); err == nil {
+		t.Fatal("SyncSnapshot accepted an empty Card collection")
+	}
+	if _, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); err != nil {
+		t.Fatalf("old card after empty rejection: %v", err)
+	}
+	if _, err := s.Sets().GetByID(ctx, "OGN"); err != nil {
+		t.Fatalf("old set after empty rejection: %v", err)
+	}
+	state, err := s.SyncState().Get(ctx)
+	if err != nil {
+		t.Fatalf("get state: %v", err)
+	}
+	if state.LastStatus != domain.SyncStatusOK || state.LastBuildID != "old-build" || state.LastSyncInputCount != 1 {
+		t.Fatalf("state after empty rejection = %+v, want old successful state", state)
+	}
+}
+
+func TestStore_SyncSnapshot_RejectsCaseInsensitiveDuplicateCardsWithoutMutation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	oldCard, _ := sampleCard(t, "ogn-001", "Old", "OGN", 1)
+	oldSet, _ := sampleSet(t, "OGN", 1)
+	if err := s.Cards().Upsert(ctx, oldCard); err != nil {
+		t.Fatalf("seed card: %v", err)
+	}
+	if err := s.Sets().Upsert(ctx, oldSet); err != nil {
+		t.Fatalf("seed set: %v", err)
+	}
+	if err := s.SyncState().MarkOK(ctx, 1, "old-build"); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	first := sampleDomainCard(t, "UNL-001", "New", "UNL", 1)
+	second := sampleDomainCard(t, "unl-001", "New Duplicate", "UNL", 1)
+	err := s.SyncSnapshot(ctx, []*domain.Card{first, second}, []*domain.Set{sampleDomainSet(t, "UNL", 2)}, store.SnapshotMetadata{BuildID: "new-build"})
+	if err == nil {
+		t.Fatal("SyncSnapshot accepted case-insensitive duplicate Riftbound IDs")
+	}
+	if _, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); err != nil {
+		t.Fatalf("old card after duplicate rejection: %v", err)
+	}
+	if _, err := s.Sets().GetByID(ctx, "OGN"); err != nil {
+		t.Fatalf("old set after duplicate rejection: %v", err)
+	}
+	state, err := s.SyncState().Get(ctx)
+	if err != nil {
+		t.Fatalf("get state: %v", err)
+	}
+	if state.LastStatus != domain.SyncStatusOK || state.LastBuildID != "old-build" || state.LastSyncInputCount != 1 {
+		t.Fatalf("state after duplicate rejection = %+v, want old successful state", state)
 	}
 }
 
@@ -563,11 +604,17 @@ func TestStore_SyncSnapshot_RollsBackCardsWhenSetWriteFails(t *testing.T) {
 	if err := s.SyncState().MarkOK(ctx, 1, "old-build"); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
+	if _, err := s.DB().ExecContext(ctx, `
+		CREATE TRIGGER fail_snapshot_set_write BEFORE INSERT ON sets
+		BEGIN SELECT RAISE(ABORT, 'forced set write failure'); END;
+	`); err != nil {
+		t.Fatalf("create set failure trigger: %v", err)
+	}
 
-	newCard, _ := sampleCard(t, "unl-001", "New", "UNL", 1)
-	err := s.SyncSnapshot(ctx, []store.CardRow{newCard}, []store.SetRow{{SetID: "UNL", CardCount: 1}}, 1, "new-build")
-	if err == nil {
-		t.Fatal("SyncSnapshot returned nil for invalid set payload")
+	newCard := sampleDomainCard(t, "unl-001", "New", "UNL", 1)
+	newSet := sampleDomainSet(t, "UNL", 1)
+	if err := s.SyncSnapshot(ctx, []*domain.Card{newCard}, []*domain.Set{newSet}, store.SnapshotMetadata{BuildID: "new-build"}); err == nil {
+		t.Fatal("SyncSnapshot returned nil after forced Set write failure")
 	}
 	if _, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); err != nil {
 		t.Fatalf("old card was not preserved: %v", err)
@@ -575,11 +622,65 @@ func TestStore_SyncSnapshot_RollsBackCardsWhenSetWriteFails(t *testing.T) {
 	if _, err := s.Cards().GetByRiftboundID(ctx, "unl-001"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("new card lookup error = %v, want ErrNoRows after rollback", err)
 	}
+	if _, err := s.Sets().GetByID(ctx, "OGN"); err != nil {
+		t.Fatalf("old set was not preserved: %v", err)
+	}
+	if _, err := s.Sets().GetByID(ctx, "UNL"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("new set lookup error = %v, want ErrNoRows after rollback", err)
+	}
 	state, err := s.SyncState().Get(ctx)
 	if err != nil {
 		t.Fatalf("get state: %v", err)
 	}
-	if state.LastBuildID != "old-build" || state.LastStatus != domain.SyncStatusOK {
+	if state.LastBuildID != "old-build" || state.LastStatus != domain.SyncStatusOK || state.LastSyncInputCount != 1 {
+		t.Fatalf("state = %+v, want old successful state after rollback", state)
+	}
+}
+
+func TestStore_SyncSnapshot_RollsBackCardsAndSetsWhenSuccessWriteFails(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	oldCard, _ := sampleCard(t, "ogn-001", "Old", "OGN", 1)
+	oldSet, _ := sampleSet(t, "OGN", 1)
+	if err := s.Cards().Upsert(ctx, oldCard); err != nil {
+		t.Fatalf("seed card: %v", err)
+	}
+	if err := s.Sets().Upsert(ctx, oldSet); err != nil {
+		t.Fatalf("seed set: %v", err)
+	}
+	if err := s.SyncState().MarkOK(ctx, 1, "old-build"); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `
+		CREATE TRIGGER fail_snapshot_success_write BEFORE UPDATE ON sync_state
+		WHEN NEW.last_status = 'ok'
+		BEGIN SELECT RAISE(ABORT, 'forced success metadata failure'); END;
+	`); err != nil {
+		t.Fatalf("create success failure trigger: %v", err)
+	}
+
+	newCard := sampleDomainCard(t, "unl-001", "New", "UNL", 1)
+	newSet := sampleDomainSet(t, "UNL", 1)
+	if err := s.SyncSnapshot(ctx, []*domain.Card{newCard}, []*domain.Set{newSet}, store.SnapshotMetadata{BuildID: "new-build"}); err == nil {
+		t.Fatal("SyncSnapshot returned nil after forced success metadata failure")
+	}
+	if _, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); err != nil {
+		t.Fatalf("old card was not preserved: %v", err)
+	}
+	if _, err := s.Cards().GetByRiftboundID(ctx, "unl-001"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("new card lookup error = %v, want ErrNoRows after rollback", err)
+	}
+	if _, err := s.Sets().GetByID(ctx, "OGN"); err != nil {
+		t.Fatalf("old set was not preserved: %v", err)
+	}
+	if _, err := s.Sets().GetByID(ctx, "UNL"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("new set lookup error = %v, want ErrNoRows after rollback", err)
+	}
+	state, err := s.SyncState().Get(ctx)
+	if err != nil {
+		t.Fatalf("get state: %v", err)
+	}
+	if state.LastBuildID != "old-build" || state.LastStatus != domain.SyncStatusOK || state.LastSyncInputCount != 1 {
 		t.Fatalf("state = %+v, want old successful state after rollback", state)
 	}
 }

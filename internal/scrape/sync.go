@@ -2,7 +2,6 @@ package scrape
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -52,8 +51,8 @@ type Syncer struct {
 }
 
 // snapshotCandidate is the complete in-memory Gallery Snapshot prepared by
-// a Sync Attempt. Its domain values are validated before they are converted
-// to persistence rows, so a rejected candidate cannot mutate the store.
+// a Sync Attempt. Its domain values are validated before publication; the
+// store owns persistence encoding and row construction.
 type snapshotCandidate struct {
 	Cards     []*domain.Card
 	Sets      []*domain.Set
@@ -90,14 +89,9 @@ func (s *Syncer) Run(ctx context.Context) error {
 		return s.fail(ctx, err)
 	}
 
-	cardRows, setRows, err := candidateRows(candidate)
-	if err != nil {
-		return s.fail(ctx, err)
-	}
-	// Cards, sets, and the successful sync state are committed together.
-	// Candidate validation happens before this call so a partial upstream
-	// payload can never replace the last known-good snapshot.
-	if err := s.Store.SyncSnapshot(ctx, cardRows, setRows, candidate.CardCount, candidate.BuildID); err != nil {
+	if err := s.Store.SyncSnapshot(ctx, candidate.Cards, candidate.Sets, store.SnapshotMetadata{
+		BuildID: candidate.BuildID,
+	}); err != nil {
 		return s.fail(ctx, fmt.Errorf("sync snapshot: %w", err))
 	}
 	log.Printf("sync ok: %d cards", candidate.CardCount)
@@ -195,44 +189,4 @@ func validateCandidate(candidate *snapshotCandidate, minCount int, required []st
 		}
 	}
 	return nil
-}
-
-// candidateRows is the only conversion from domain candidate values to
-// persistence rows. It runs after all in-memory validation and before the
-// store's existing snapshot transaction begins.
-func candidateRows(candidate *snapshotCandidate) ([]store.CardRow, []store.SetRow, error) {
-	cardRows := make([]store.CardRow, 0, len(candidate.Cards))
-	for _, card := range candidate.Cards {
-		payload, err := store.EncodeCard(card)
-		if err != nil {
-			return nil, nil, fmt.Errorf("encode card %s: %w", card.RiftboundID, err)
-		}
-		cardRows = append(cardRows, store.CardRow{
-			RiftboundID:     card.RiftboundID,
-			PublicCode:      card.PublicCode,
-			SetID:           card.Set.SetID,
-			CollectorNumber: card.CollectorNumber,
-			Name:            card.Name,
-			CleanName:       card.Metadata.CleanName,
-			Payload:         payload,
-		})
-	}
-
-	setRows := make([]store.SetRow, 0, len(candidate.Sets))
-	for _, set := range candidate.Sets {
-		payload, err := json.Marshal(set)
-		if err != nil {
-			return nil, nil, fmt.Errorf("encode set %s: %w", set.SetID, err)
-		}
-		cardCount := 0
-		if set.CardCount != nil {
-			cardCount = *set.CardCount
-		}
-		setRows = append(setRows, store.SetRow{
-			SetID:     set.SetID,
-			CardCount: cardCount,
-			Payload:   payload,
-		})
-	}
-	return cardRows, setRows, nil
 }

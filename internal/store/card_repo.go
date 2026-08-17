@@ -3,12 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
-
-	"github.com/xalevagre7/riftapi/internal/domain"
 )
 
 // CardRow is the database-level representation of a Card. The full
@@ -32,8 +29,8 @@ type CardRepo struct{ db *sql.DB }
 // the other repositories; there is no per-repo connection.
 func NewCardRepo(db *sql.DB) *CardRepo { return &CardRepo{db: db} }
 
-// upsertSQL is the single source of truth for the upsert statement.
-// Used by both Upsert (one row) and SyncCards (in a transaction).
+// upsertSQL is the statement used by the standalone CardRepo.Upsert helper
+// and by the Store snapshot transaction.
 const upsertSQL = `
 	INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload)
 	VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -58,30 +55,6 @@ func (r *CardRepo) Upsert(ctx context.Context, row CardRow) error {
 	return nil
 }
 
-// SyncCards replaces the entire card set in a single transaction: it
-// upserts every row in `rows` and deletes any pre-existing card whose
-// riftbound_id is not in the new set. The result is that the store
-// always contains exactly the cards from the most recent successful
-// sync — no stale cards accumulate. Returns nil on commit, an error
-// if any step fails (the transaction is rolled back so the store
-// remains untouched).
-//
-// If rows is empty, every card in the store is deleted.
-func (r *CardRepo) SyncCards(ctx context.Context, rows []CardRow) error {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if err := replaceCards(ctx, tx, rows); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// args converts a CardRow to the parameter slice for upsertSQL. The
-// PublicCode column is nullable; everything else is non-null.
 func (r *CardRepo) args(row CardRow) []any {
 	return cardArgs(row)
 }
@@ -461,11 +434,4 @@ func scanCardRow(s rowScanner) (*CardRow, error) {
 		row.PublicCode = publicCode.String
 	}
 	return &row, nil
-}
-
-// EncodeCard serialises a domain.Card to the JSON blob stored in the
-// payload column. The JSON is the card data wire format verbatim.
-// Used by the scraper (Phase 2) before Upsert.
-func EncodeCard(c *domain.Card) ([]byte, error) {
-	return json.Marshal(c)
 }
