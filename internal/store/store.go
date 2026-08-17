@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/xalevagre7/riftapi/internal/domain"
-
 	// Pure-Go SQLite driver. No CGO, ARM cross-compile works without
 	// a cross toolchain, which matters for the linux/arm64 Pi target.
 	_ "modernc.org/sqlite"
@@ -121,25 +119,3 @@ func (s *Store) Sets() *SetRepo { return NewSetRepo(s.db) }
 // State returns a repository for the singleton published Snapshot and latest
 // Sync Attempt metadata.
 func (s *Store) State() *StateRepo { return NewStateRepo(s.db) }
-
-// HealthSnapshot reads the published Snapshot and latest Sync Attempt from one
-// SQLite read transaction. This prevents /health from combining metadata from
-// different committed states while a scraper publishes a Snapshot.
-func (s *Store) HealthSnapshot(ctx context.Context) (*domain.HealthState, error) {
-	if s == nil || s.db == nil {
-		return nil, fmt.Errorf("store is not open")
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin health read tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	state, err := getHealthState(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit health read tx: %w", err)
-	}
-	return state, nil
-}

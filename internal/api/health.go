@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"time"
 
 	"github.com/xalevagre7/riftapi/internal/domain"
 	healthcheck "github.com/xalevagre7/riftapi/internal/health"
@@ -12,40 +11,6 @@ import (
 // Snapshot must contain for /health to report status "ok". A successful
 // publication below this threshold remains degraded/200.
 var SyncMinCardCount = 1100
-
-type snapshotHealthResponse struct {
-	PublishedAt *time.Time `json:"published_at"`
-	CardCount   *int       `json:"card_count"`
-	BuildID     *string    `json:"build_id"`
-}
-
-type attemptHealthResponse struct {
-	AttemptedAt *time.Time        `json:"attempted_at"`
-	Status      domain.SyncStatus `json:"status"`
-	Error       *string           `json:"error"`
-}
-
-func snapshotHealthValue(snapshot *domain.Snapshot) any {
-	if snapshot == nil {
-		return nil
-	}
-	return snapshotHealthResponse{
-		PublishedAt: snapshot.PublishedAt,
-		CardCount:   snapshot.CardCount,
-		BuildID:     snapshot.BuildID,
-	}
-}
-
-func attemptHealthValue(attempt *domain.SyncAttempt) any {
-	if attempt == nil {
-		return nil
-	}
-	return attemptHealthResponse{
-		AttemptedAt: attempt.AttemptedAt,
-		Status:      attempt.Status,
-		Error:       attempt.Error,
-	}
-}
 
 // root handles GET /. It returns a tiny JSON page describing the API
 // and including the Riot "Legal Jibber Jabber" attribution that ADR-0001
@@ -67,7 +32,7 @@ func (s *Server) root(w http.ResponseWriter, _ *http.Request) {
 // A failed latest attempt is error/503 even when the prior Snapshot remains
 // available and readable.
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	state, err := s.store.HealthSnapshot(r.Context())
+	state, err := s.store.State().Get(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"status":       "error",
@@ -99,7 +64,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, httpStatus, map[string]any{
 		"status":       status,
 		"degraded":     degraded,
-		"snapshot":     snapshotHealthValue(state.Snapshot),
-		"last_attempt": attemptHealthValue(state.LastAttempt),
+		"snapshot":     state.Snapshot,
+		"last_attempt": state.LastAttempt,
 	})
 }

@@ -10,9 +10,9 @@ import (
 	"github.com/xalevagre7/riftapi/internal/domain"
 )
 
-// sqlExecer is implemented by both *sql.DB and *sql.Tx. Keeping the write
-// helpers on this small interface lets the standalone repository methods and
-// the full-snapshot transaction share exactly the same SQL.
+// sqlExecer is implemented by both *sql.DB and *sql.Tx. Keeping the Store's
+// private write helpers on this small interface lets the full-snapshot
+// transaction share one SQL implementation.
 type sqlExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
@@ -25,6 +25,19 @@ type SnapshotMetadata struct {
 	BuildID string
 }
 
+const cardUpsertSQL = `
+	INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload)
+	VALUES (?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(riftbound_id) DO UPDATE SET
+		public_code      = excluded.public_code,
+		set_id           = excluded.set_id,
+		collector_number = excluded.collector_number,
+		name             = excluded.name,
+		clean_name       = excluded.clean_name,
+		payload          = excluded.payload,
+		updated_at       = CURRENT_TIMESTAMP
+`
+
 const setUpsertSQL = `
 	INSERT INTO sets (set_id, card_count, payload)
 	VALUES (?, ?, ?)
@@ -34,7 +47,7 @@ const setUpsertSQL = `
 `
 
 func execCardUpsert(ctx context.Context, execer sqlExecer, row CardRow) (sql.Result, error) {
-	return execer.ExecContext(ctx, upsertSQL, cardArgs(row)...)
+	return execer.ExecContext(ctx, cardUpsertSQL, cardArgs(row)...)
 }
 
 func execSetUpsert(ctx context.Context, execer sqlExecer, row SetRow) (sql.Result, error) {
@@ -203,7 +216,7 @@ func snapshotRows(cards []*domain.Card, sets []*domain.Set) ([]CardRow, []SetRow
 			return nil, nil, fmt.Errorf("snapshot card %d has empty Riftbound ID", i)
 		}
 		if _, exists := seenCards[id]; exists {
-			return nil, nil, fmt.Errorf("duplicate card id %q in snapshot", card.RiftboundID)
+			return nil, nil, fmt.Errorf("duplicate Riftbound ID %q in snapshot", card.RiftboundID)
 		}
 		seenCards[id] = struct{}{}
 

@@ -12,6 +12,9 @@ import (
 // per-card parse errors) and the set metadata is pre-extracted into
 // a map for the transformer's overnumbered check.
 type Page struct {
+	// BuildID is the top-level Next.js build identifier from __NEXT_DATA__.
+	// It is empty when the upstream omits the field.
+	BuildID string
 	// CollectorMaxBySet maps a set_id (e.g. "OGN") to the set's
 	// collectorNumberMax (e.g. 298). Sourced from
 	// blades[2].sets.items[].collectorNumberMax.
@@ -30,8 +33,7 @@ var nextDataRe = regexp.MustCompile(
 // and returns a Page. The expected shape is:
 //
 //	<script id="__NEXT_DATA__" type="application/json">
-//	  {"props":{"pageProps":{"page":{"blades":[
-//	    ...3 blades...,
+//	  {"buildId":"...","props":{"pageProps":{"page":{"blades":[
 //	    {"type":"...","sets":{"items":[
 //	      {"id":"OGN","collectorNumberMax":298,...},
 //	      ...
@@ -59,7 +61,8 @@ func ParsePage(html []byte) (*Page, error) {
 
 	// Unmarshal the outer shape to reach the blades array.
 	var outer struct {
-		Props struct {
+		BuildID string `json:"buildId"`
+		Props   struct {
 			PageProps struct {
 				Page struct {
 					Blades []json.RawMessage `json:"blades"`
@@ -99,9 +102,9 @@ func ParsePage(html []byte) (*Page, error) {
 	}
 
 	page := &Page{
+		BuildID:   outer.BuildID,
 		CardJSONs: blade.Cards.Items,
 	}
-
 	if blade.Sets != nil {
 		page.CollectorMaxBySet = make(map[string]int, len(blade.Sets.Items))
 		for _, s := range blade.Sets.Items {

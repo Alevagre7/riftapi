@@ -2,7 +2,6 @@ package api_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,13 +62,8 @@ var sampleCards = []sampleCard{
 func seedStore(t *testing.T) *store.Store {
 	t.Helper()
 	st := newTestStore(t)
-	repo := st.Cards()
-	ctx := context.Background()
 	for _, c := range sampleCards {
-		row := buildCardRow(t, c)
-		if err := repo.Upsert(ctx, row); err != nil {
-			t.Fatalf("Upsert %s: %v", c.riftboundID, err)
-		}
+		seedCardRow(t, st, buildCardRow(t, c))
 	}
 	return st
 }
@@ -139,6 +133,29 @@ func buildCardRow(t *testing.T, c sampleCard) store.CardRow {
 		Name:            c.name,
 		CleanName:       strings.ToLower(c.name),
 		Payload:         payload,
+	}
+}
+
+func seedCardRow(t *testing.T, st *store.Store, row store.CardRow) {
+	t.Helper()
+	var publicCode any
+	if row.PublicCode != "" {
+		publicCode = row.PublicCode
+	}
+	if _, err := st.DB().ExecContext(context.Background(), `
+		INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, row.RiftboundID, publicCode, row.SetID, row.CollectorNumber, row.Name, row.CleanName, row.Payload); err != nil {
+		t.Fatalf("seed card %s: %v", row.RiftboundID, err)
+	}
+}
+
+func seedSetRow(t *testing.T, st *store.Store, row store.SetRow) {
+	t.Helper()
+	if _, err := st.DB().ExecContext(context.Background(), `
+		INSERT INTO sets (set_id, card_count, payload) VALUES (?, ?, ?)
+	`, row.SetID, row.CardCount, row.Payload); err != nil {
+		t.Fatalf("seed set %s: %v", row.SetID, err)
 	}
 }
 
@@ -447,9 +464,7 @@ func TestCardsName_ExactIncludesVariantsWithSameName(t *testing.T) {
 	st := seedStore(t)
 	variant := sampleCards[0]
 	variant.riftboundID = "ogn-011a"
-	if err := st.Cards().Upsert(context.Background(), buildCardRow(t, variant)); err != nil {
-		t.Fatalf("Upsert variant: %v", err)
-	}
+	seedCardRow(t, st, buildCardRow(t, variant))
 	rr := do(t, api.NewServer(st), "/cards/name?exact=Abandon")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
@@ -847,18 +862,12 @@ func TestIndexTags_DistinctArrayValues(t *testing.T) {
 
 // --- Phase 5: /sets/* ----------------------------------------------------
 
-// seedSets inserts a small set of SetRows directly via the
-// SetRepo. The API tests need a non-empty sets table to exercise
-// /sets; the syncer populates this in production, but the API
-// tests should not depend on the syncer.
+// seedSets inserts test SetRows directly into the temporary SQLite database.
+// Production SetRepo remains read-only; API tests do not depend on the syncer.
 func seedSets(t *testing.T, st *store.Store, sets ...store.SetRow) {
 	t.Helper()
-	repo := st.Sets()
-	ctx := context.Background()
 	for _, row := range sets {
-		if err := repo.Upsert(ctx, row); err != nil {
-			t.Fatalf("seed sets: %v", err)
-		}
+		seedSetRow(t, st, row)
 	}
 }
 
@@ -1037,9 +1046,8 @@ func TestSetByCardmarketID_AlwaysNotFound(t *testing.T) {
 // --- smoke: ensure the helper paths compile and resolve --------------------
 
 func TestSmoke_StoreRoundTrip(t *testing.T) {
-	// Sanity check: a row inserted via Upsert can be read back. This
-	// guards against the test scaffolding drifting from the store's
-	// actual column layout.
+	// Sanity check: a row inserted by the test-local SQLite fixture helper
+	// can be read back through the public repository query.
 	st := seedStore(t)
 	got, err := st.Cards().GetByRiftboundID(context.Background(), "ogn-011")
 	if err != nil {
@@ -1048,5 +1056,4 @@ func TestSmoke_StoreRoundTrip(t *testing.T) {
 	if got.Name != "Abandon" {
 		t.Errorf("Name = %q, want Abandon", got.Name)
 	}
-	_ = sql.ErrNoRows // silence unused import if the smoke test is removed
 }

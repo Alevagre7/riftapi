@@ -32,6 +32,9 @@ func TestParsePage_Valid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePage: %v", err)
 	}
+	if page.BuildID != "fixture-build-id" {
+		t.Errorf("BuildID = %q, want fixture-build-id", page.BuildID)
+	}
 
 	if len(page.CollectorMaxBySet) != 1 {
 		t.Errorf("CollectorMaxBySet has %d entries, want 1", len(page.CollectorMaxBySet))

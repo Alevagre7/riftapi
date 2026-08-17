@@ -16,20 +16,11 @@ type SetRow struct {
 	Payload   []byte
 }
 
-// SetRepo is the read/write surface for sets.
+// SetRepo is the read-only query surface for sets.
 type SetRepo struct{ db *sql.DB }
 
 // NewSetRepo returns a SetRepo backed by db.
 func NewSetRepo(db *sql.DB) *SetRepo { return &SetRepo{db: db} }
-
-// Upsert inserts the set or replaces the existing row with the same
-// set_id. The Payload must be valid JSON.
-func (r *SetRepo) Upsert(ctx context.Context, row SetRow) error {
-	if _, err := execSetUpsert(ctx, r.db, row); err != nil {
-		return fmt.Errorf("upsert set %s: %w", row.SetID, err)
-	}
-	return nil
-}
 
 // GetByID returns the set with the given set_id (e.g. "ogn") or
 // sql.ErrNoRows if no such set exists. The match is case-insensitive;

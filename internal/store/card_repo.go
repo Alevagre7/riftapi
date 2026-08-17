@@ -21,43 +21,13 @@ type CardRow struct {
 	Payload         []byte
 }
 
-// CardRepo is the read/write surface for cards. All methods are safe
-// for concurrent use; the underlying *sql.DB serialises writes.
+// CardRepo is the read-only query surface for cards. All methods are safe
+// for concurrent use; the underlying *sql.DB serialises reads.
 type CardRepo struct{ db *sql.DB }
 
 // NewCardRepo returns a CardRepo backed by db. The db is shared with
 // the other repositories; there is no per-repo connection.
 func NewCardRepo(db *sql.DB) *CardRepo { return &CardRepo{db: db} }
-
-// upsertSQL is the statement used by the standalone CardRepo.Upsert helper
-// and by the Store snapshot transaction.
-const upsertSQL = `
-	INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload)
-	VALUES (?, ?, ?, ?, ?, ?, ?)
-	ON CONFLICT(riftbound_id) DO UPDATE SET
-		public_code      = excluded.public_code,
-		set_id           = excluded.set_id,
-		collector_number = excluded.collector_number,
-		name             = excluded.name,
-		clean_name       = excluded.clean_name,
-		payload          = excluded.payload,
-		updated_at       = CURRENT_TIMESTAMP
-`
-
-// Upsert inserts the card or replaces the existing row with the same
-// riftbound_id. The Payload must be valid JSON; this method does not
-// validate it (the transformer is the only writer and produces valid
-// JSON by construction).
-func (r *CardRepo) Upsert(ctx context.Context, row CardRow) error {
-	if _, err := execCardUpsert(ctx, r.db, row); err != nil {
-		return fmt.Errorf("upsert card %s: %w", row.RiftboundID, err)
-	}
-	return nil
-}
-
-func (r *CardRepo) args(row CardRow) []any {
-	return cardArgs(row)
-}
 
 func cardArgs(row CardRow) []any {
 	var publicCode sql.NullString
@@ -165,8 +135,8 @@ func (r *CardRepo) GetRandomCard(ctx context.Context) (*CardRow, error) {
 	return r.scanOne(ctx, q)
 }
 
-// All returns every card in the store. Intended for tests and the
-// scraper's full-replace mode; not for the API surface.
+// All returns every card in the store. Intended for tests and diagnostics;
+// it is not part of the API surface.
 func (r *CardRepo) All(ctx context.Context) ([]*CardRow, error) {
 	const q = `
 		SELECT riftbound_id, public_code, set_id, collector_number, name, clean_name, payload

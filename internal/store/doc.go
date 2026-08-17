@@ -1,6 +1,6 @@
 // Package store is the SQLite repository layer. It owns the database
-// connection, schema migrations, and the typed repositories that the
-// scraper and the API read and write through.
+// connection, schema migrations, and the typed read repositories used by
+// the API. Successful scraper writes cross Store.SyncSnapshot only.
 //
 // The connection uses WAL mode and a single *sql.DB per process. The
 // scraper replaces Cards, Sets, published Snapshot metadata, and successful

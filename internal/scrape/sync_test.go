@@ -33,6 +33,49 @@ func newTestStore(t *testing.T) *store.Store {
 	return s
 }
 
+func seedCard(t *testing.T, st *store.Store, row store.CardRow) {
+	t.Helper()
+	var publicCode any
+	if row.PublicCode != "" {
+		publicCode = row.PublicCode
+	}
+	if _, err := st.DB().ExecContext(context.Background(), `
+		INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, row.RiftboundID, publicCode, row.SetID, row.CollectorNumber, row.Name, row.CleanName, row.Payload); err != nil {
+		t.Fatalf("seed card %s: %v", row.RiftboundID, err)
+	}
+}
+
+func seedSet(t *testing.T, st *store.Store, row store.SetRow) {
+	t.Helper()
+	if _, err := st.DB().ExecContext(context.Background(), `
+		INSERT INTO sets (set_id, card_count, payload) VALUES (?, ?, ?)
+	`, row.SetID, row.CardCount, row.Payload); err != nil {
+		t.Fatalf("seed set %s: %v", row.SetID, err)
+	}
+}
+
+func seedStateOK(t *testing.T, st *store.Store, cardCount int, buildID string) {
+	t.Helper()
+	var build any
+	if buildID != "" {
+		build = buildID
+	}
+	if _, err := st.DB().ExecContext(context.Background(), `
+		UPDATE sync_state
+		SET published_at = CURRENT_TIMESTAMP,
+		    published_card_count = ?,
+		    published_build_id = ?,
+		    last_attempt_at = CURRENT_TIMESTAMP,
+		    last_attempt_status = 'ok',
+		    last_attempt_error = NULL
+		WHERE id = 1
+	`, cardCount, build); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+}
+
 // recordingSender captures every message it is asked to send so tests
 // can assert that the right alert fired (or didn't).
 type recordingSender struct {
@@ -107,10 +150,9 @@ func TestSyncer_Run_HappyPath(t *testing.T) {
 	alert := &recordingSender{}
 
 	syn := &scrape.Syncer{
-		Store:   st,
-		Client:  scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test", Timeout: 0, MaxRetries: 0}),
-		Alert:   alert,
-		BuildID: "test-build",
+		Store:  st,
+		Client: scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test", Timeout: 0, MaxRetries: 0}),
+		Alert:  alert,
 		// No MinCount / Required: the fixture has 2 cards; we want
 		// the run to pass on the hard non-empty check, not on a threshold
 		// that would only pass against the live upstream.
@@ -155,8 +197,8 @@ func TestSyncer_Run_HappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("State.Get: %v", err)
 	}
-	if !stateSnapshotOK(state, 2, "test-build") {
-		t.Fatalf("state = %+v, want successful two-card snapshot", state)
+	if !stateSnapshotOK(state, 2, "fixture-build-id") {
+		t.Fatalf("state = %+v, want successful two-card snapshot with fixture build ID", state)
 	}
 
 	// 5. No alerts were sent on the success path.
@@ -175,16 +217,8 @@ func TestSyncer_Run_FailsBelowMinCount(t *testing.T) {
 	upstream := upstreamFromFixture(t, body)
 	st := newTestStore(t)
 	alert := &recordingSender{}
-	if err := st.Cards().Upsert(context.Background(), store.CardRow{
-		RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`),
-	}); err != nil {
-		t.Fatalf("seed old card: %v", err)
-	}
-	if err := st.Sets().Upsert(context.Background(), store.SetRow{
-		SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`),
-	}); err != nil {
-		t.Fatalf("seed old set: %v", err)
-	}
+	seedCard(t, st, store.CardRow{RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`)})
+	seedSet(t, st, store.SetRow{SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`)})
 
 	syn := &scrape.Syncer{
 		Store:    st,
@@ -238,11 +272,7 @@ func TestSyncer_Run_ToleratesInvalidCardWhenCandidatePasses(t *testing.T) {
 	upstream := upstreamFromFixture(t, []byte(invalidBody))
 	st := newTestStore(t)
 	alert := &recordingSender{}
-	if err := st.Cards().Upsert(context.Background(), store.CardRow{
-		RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`),
-	}); err != nil {
-		t.Fatalf("seed old card: %v", err)
-	}
+	seedCard(t, st, store.CardRow{RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`)})
 
 	syn := &scrape.Syncer{
 		Store:    st,
@@ -266,11 +296,66 @@ func TestSyncer_Run_ToleratesInvalidCardWhenCandidatePasses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("State.Get: %v", err)
 	}
-	if !stateSnapshotOK(state, 1, "") {
-		t.Fatalf("state = %+v, want successful one-card candidate", state)
+	if !stateSnapshotOK(state, 1, "fixture-build-id") {
+		t.Fatalf("state = %+v, want successful one-card candidate with fixture build ID", state)
 	}
 	if msgs := alert.messages(); len(msgs) != 0 {
 		t.Errorf("expected no alerts for tolerated transform failure, got %v", msgs)
+	}
+}
+
+func TestSyncer_Run_ToleratedTransformLossBelowMinCountPreservesSnapshot(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("..", "..", "testdata", "gallery", "sample.html"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	invalidBody := strings.Replace(string(body), `"label":"3"`, `"label":"not-a-number"`, 1)
+	if invalidBody == string(body) {
+		t.Fatal("test fixture did not contain the expected numeric stat label")
+	}
+	upstream := upstreamFromFixture(t, []byte(invalidBody))
+	st := newTestStore(t)
+	alert := &recordingSender{}
+	seedCard(t, st, store.CardRow{RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`)})
+	seedSet(t, st, store.SetRow{SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`)})
+	seedStateOK(t, st, 1, "old-build")
+
+	syn := &scrape.Syncer{
+		Store:    st,
+		Client:   scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test", MaxRetries: 0}),
+		Alert:    alert,
+		MinCount: 2,
+	}
+	err = syn.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "only 1 cards parsed, want >= 2") {
+		t.Fatalf("Run error = %v, want causal below-MinCount error", err)
+	}
+	state, err := st.State().Get(context.Background())
+	if err != nil {
+		t.Fatalf("State.Get: %v", err)
+	}
+	if !stateFailed(state, "only 1 cards parsed, want >= 2") {
+		t.Fatalf("state = %+v, want failed latest attempt with causal error", state)
+	}
+	if state.Snapshot == nil || state.Snapshot.CardCount == nil || *state.Snapshot.CardCount != 1 || state.Snapshot.BuildID == nil || *state.Snapshot.BuildID != "old-build" {
+		t.Fatalf("snapshot = %+v, want preserved old publication", state.Snapshot)
+	}
+	oldCard, err := st.Cards().GetByRiftboundID(context.Background(), "old-card")
+	if err != nil || oldCard.Name != "Old" {
+		t.Fatalf("old card = %+v, err %v; want preserved old card", oldCard, err)
+	}
+	oldSet, err := st.Sets().GetByID(context.Background(), "OLD")
+	if err != nil || oldSet.CardCount != 1 {
+		t.Fatalf("old set = %+v, err %v; want preserved old set", oldSet, err)
+	}
+	if _, err := st.Cards().GetByRiftboundID(context.Background(), "ogn-066a"); err == nil {
+		t.Fatal("new valid card was published after below-MinCount rejection")
+	}
+	if _, err := st.Sets().GetByID(context.Background(), "OGN"); err == nil {
+		t.Fatal("new set was published after below-MinCount rejection")
+	}
+	if msgs := alert.messages(); len(msgs) != 1 {
+		t.Errorf("alerts = %d, want one alert: %v", len(msgs), msgs)
 	}
 }
 
@@ -288,16 +373,8 @@ func TestSyncer_Run_RejectsEmptyCandidateWithoutReplacingSnapshot(t *testing.T) 
 	upstream := upstreamFromFixture(t, []byte(emptyBody))
 	st := newTestStore(t)
 	alert := &recordingSender{}
-	if err := st.Cards().Upsert(context.Background(), store.CardRow{
-		RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`),
-	}); err != nil {
-		t.Fatalf("seed old card: %v", err)
-	}
-	if err := st.Sets().Upsert(context.Background(), store.SetRow{
-		SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`),
-	}); err != nil {
-		t.Fatalf("seed old set: %v", err)
-	}
+	seedCard(t, st, store.CardRow{RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`)})
+	seedSet(t, st, store.SetRow{SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`)})
 
 	syn := &scrape.Syncer{
 		Store:  st,
@@ -337,16 +414,8 @@ func TestSyncer_Run_RejectsMissingRequiredCardWithoutReplacingSnapshot(t *testin
 	upstream := upstreamFromFixture(t, body)
 	st := newTestStore(t)
 	alert := &recordingSender{}
-	if err := st.Cards().Upsert(context.Background(), store.CardRow{
-		RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`),
-	}); err != nil {
-		t.Fatalf("seed old card: %v", err)
-	}
-	if err := st.Sets().Upsert(context.Background(), store.SetRow{
-		SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`),
-	}); err != nil {
-		t.Fatalf("seed old set: %v", err)
-	}
+	seedCard(t, st, store.CardRow{RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`)})
+	seedSet(t, st, store.SetRow{SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`)})
 
 	syn := &scrape.Syncer{
 		Store:    st,
@@ -386,21 +455,13 @@ func TestSyncer_Run_RejectsDuplicateRiftboundIDWithoutReplacingSnapshot(t *testi
 	}
 	duplicateBody := strings.Replace(string(body), `"id":"ogn-066a-298"`, `"id":"ogn-011-298"`, 1)
 	if duplicateBody == string(body) {
-		t.Fatal("test fixture did not contain the expected second card id")
+		t.Fatal("test fixture did not contain the expected second Riftbound ID")
 	}
 	upstream := upstreamFromFixture(t, []byte(duplicateBody))
 	st := newTestStore(t)
 	alert := &recordingSender{}
-	if err := st.Cards().Upsert(context.Background(), store.CardRow{
-		RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`),
-	}); err != nil {
-		t.Fatalf("seed old card: %v", err)
-	}
-	if err := st.Sets().Upsert(context.Background(), store.SetRow{
-		SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`),
-	}); err != nil {
-		t.Fatalf("seed old set: %v", err)
-	}
+	seedCard(t, st, store.CardRow{RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`)})
+	seedSet(t, st, store.SetRow{SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`)})
 
 	syn := &scrape.Syncer{
 		Store:  st,
@@ -408,7 +469,7 @@ func TestSyncer_Run_RejectsDuplicateRiftboundIDWithoutReplacingSnapshot(t *testi
 		Alert:  alert,
 	}
 	err = syn.Run(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "duplicate card id") {
+	if err == nil || !strings.Contains(err.Error(), "duplicate Riftbound ID") {
 		t.Fatalf("Run error = %v, want duplicate-Riftbound-ID failure", err)
 	}
 	if count, err := st.Cards().Count(context.Background()); err != nil || count != 1 {
@@ -424,11 +485,67 @@ func TestSyncer_Run_RejectsDuplicateRiftboundIDWithoutReplacingSnapshot(t *testi
 	if err != nil {
 		t.Fatalf("State.Get: %v", err)
 	}
-	if !stateFailed(state, "duplicate card id") {
+	if !stateFailed(state, "duplicate Riftbound ID") {
 		t.Fatalf("state = %+v, want failed duplicate attempt", state)
 	}
 	if msgs := alert.messages(); len(msgs) != 1 {
 		t.Errorf("expected one alert for duplicate candidate, got %d: %v", len(msgs), msgs)
+	}
+}
+
+func TestSyncer_Run_PublicationWriteFailurePreservesSnapshot(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("..", "..", "testdata", "gallery", "sample.html"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	upstream := upstreamFromFixture(t, body)
+	st := newTestStore(t)
+	alert := &recordingSender{}
+	seedCard(t, st, store.CardRow{RiftboundID: "old-card", SetID: "OLD", Name: "Old", Payload: []byte(`{"name":"Old"}`)})
+	seedSet(t, st, store.SetRow{SetID: "OLD", CardCount: 1, Payload: []byte(`{"set_id":"OLD"}`)})
+	seedStateOK(t, st, 1, "old-build")
+	if _, err := st.DB().ExecContext(context.Background(), `
+		CREATE TRIGGER fail_sync_publication_set BEFORE INSERT ON sets
+		BEGIN SELECT RAISE(ABORT, 'forced publication write failure'); END;
+	`); err != nil {
+		t.Fatalf("create publication failure trigger: %v", err)
+	}
+
+	syn := &scrape.Syncer{
+		Store:  st,
+		Client: scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test", MaxRetries: 0}),
+		Alert:  alert,
+	}
+	err = syn.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "sync snapshot") || !strings.Contains(err.Error(), "forced publication write failure") {
+		t.Fatalf("Run error = %v, want causal publication error", err)
+	}
+	state, err := st.State().Get(context.Background())
+	if err != nil {
+		t.Fatalf("State.Get: %v", err)
+	}
+	if !stateFailed(state, "forced publication write failure") {
+		t.Fatalf("state = %+v, want failed latest attempt with causal publication error", state)
+	}
+	if state.Snapshot == nil || state.Snapshot.CardCount == nil || *state.Snapshot.CardCount != 1 || state.Snapshot.BuildID == nil || *state.Snapshot.BuildID != "old-build" {
+		t.Fatalf("snapshot = %+v, want preserved old publication", state.Snapshot)
+	}
+	oldCard, err := st.Cards().GetByRiftboundID(context.Background(), "old-card")
+	if err != nil || oldCard.Name != "Old" {
+		t.Fatalf("old card = %+v, err %v; want preserved old card", oldCard, err)
+	}
+	oldSet, err := st.Sets().GetByID(context.Background(), "OLD")
+	if err != nil || oldSet.CardCount != 1 {
+		t.Fatalf("old set = %+v, err %v; want preserved old set", oldSet, err)
+	}
+	if _, err := st.Cards().GetByRiftboundID(context.Background(), "ogn-011"); err == nil {
+		t.Fatal("new card was published after publication write failure")
+	}
+	if _, err := st.Sets().GetByID(context.Background(), "OGN"); err == nil {
+		t.Fatal("new set was published after publication write failure")
+	}
+	if msgs := alert.messages(); len(msgs) != 1 {
+		t.Errorf("alerts = %d, want one alert: %v", len(msgs), msgs)
 	}
 }
 

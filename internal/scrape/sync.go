@@ -42,10 +42,6 @@ type Syncer struct {
 	// validated candidate for the sync to be considered successful. Acts as a
 	// stronger sanity check than MinCount alone. Empty means "no required cards."
 	Required []string
-
-	// BuildID is an opaque upstream identifier (the Next.js build
-	// id, if available) recorded on the published Snapshot. Empty is fine.
-	BuildID string
 }
 
 // snapshotCandidate is the complete in-memory Gallery Snapshot prepared by
@@ -125,7 +121,7 @@ func (s *Syncer) fail(_ context.Context, err error) error {
 func (s *Syncer) buildCandidate(page *Page) *snapshotCandidate {
 	candidate := &snapshotCandidate{
 		Cards:   make([]*domain.Card, 0, len(page.CardJSONs)),
-		BuildID: s.BuildID,
+		BuildID: page.BuildID,
 	}
 	setsByID := make(map[string]*domain.Set)
 	for i, raw := range page.CardJSONs {
@@ -175,7 +171,7 @@ func validateCandidate(candidate *snapshotCandidate, minCount int, required []st
 			return fmt.Errorf("candidate card has empty Riftbound ID")
 		}
 		if _, exists := seen[id]; exists {
-			return fmt.Errorf("duplicate card id %q in candidate", card.RiftboundID)
+			return fmt.Errorf("duplicate Riftbound ID %q in candidate", card.RiftboundID)
 		}
 		seen[id] = struct{}{}
 	}
