@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -10,27 +9,30 @@ import (
 	"github.com/xalevagre7/riftapi/internal/store"
 )
 
-// listCards handles GET /cards?sort=&dir=&set_id=&page=&size=.
-// Returns a paginated list of cards. Response shape is the
-// search-response shape: {items, total, page, size, pages}.
+// listCards handles GET /cards with composable filters, sort, and pagination.
 func (s *Server) listCards(w http.ResponseWriter, r *http.Request) {
+	if s.checkSnapshotCache(w, r) {
+		return
+	}
 	opts, err := parseListOptions(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rows, total, err := s.store.Cards().List(r.Context(), opts)
+	rows, total, err := s.store.ListCards(r.Context(), opts)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.internalError(w, r, "list cards failed", err)
 		return
 	}
-	writeSearchResponse(w, rows, total, opts)
+	writeCardEnvelope(w, rows, total, opts.Page, opts.Size)
 }
 
-// searchCards handles GET /cards/search?query=&sort=&dir=&set_id=&page=&size=.
-// Full-text search on text.plain. Response shape is the search-response
-// SearchResponse.
+// searchCards handles GET /cards/search?query=... using SQLite FTS5 with
+// relevance ranking and all composable GET /cards filters.
 func (s *Server) searchCards(w http.ResponseWriter, r *http.Request) {
+	if s.checkSnapshotCache(w, r) {
+		return
+	}
 	query := strings.TrimSpace(r.URL.Query().Get("query"))
 	if query == "" {
 		writeError(w, http.StatusBadRequest, "query is required")
@@ -41,25 +43,21 @@ func (s *Server) searchCards(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rows, total, err := s.store.Cards().SearchText(r.Context(), query, opts)
+	rows, total, err := s.store.SearchCards(r.Context(), query, opts)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.internalError(w, r, "search cards failed", err)
 		return
 	}
-	writeSearchResponse(w, rows, total, opts)
+	writeCardEnvelope(w, rows, total, opts.Page, opts.Size)
 }
 
-// getCardByTcgPlayerID handles GET /cards/tcgplayer/{id}. The
-// gallery does not expose tcgplayer_id (ADR-0001), so this
-// endpoint is registered for API surface completeness but always
-// returns 404.
+// getCardByTcgPlayerID handles GET /cards/tcgplayer/{id} (always 404).
 func (s *Server) getCardByTcgPlayerID(w http.ResponseWriter, _ *http.Request) {
 	writeError(w, http.StatusNotFound, "tcgplayer_id is not available in the upstream gallery (ADR-0001)")
 }
 
-// parseListOptions extracts and validates the list/search query parameters.
-// Page and size zero retain their store defaults; negative values and unknown
-// sort directions are caller errors rather than silently changing the query.
+// parseListOptions extracts and validates list/search filter, sort, and
+// pagination query parameters.
 func parseListOptions(r *http.Request) (store.ListCardsOptions, error) {
 	q := r.URL.Query()
 	page, err := parseOptionalInt(q.Get("page"), "page")
@@ -86,12 +84,48 @@ func parseListOptions(r *http.Request) (store.ListCardsOptions, error) {
 	default:
 		return store.ListCardsOptions{}, fmt.Errorf("unsupported sort %q", sort)
 	}
+
+	energy, err := parseOptionalIntPtr(q.Get("energy"), "energy")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
+	might, err := parseOptionalIntPtr(q.Get("might"), "might")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
+	power, err := parseOptionalIntPtr(q.Get("power"), "power")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
+	altArt, err := parseOptionalBoolPtr(q.Get("alternate_art"), "alternate_art")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
+	overnumbered, err := parseOptionalBoolPtr(q.Get("overnumbered"), "overnumbered")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
+	signature, err := parseOptionalBoolPtr(q.Get("signature"), "signature")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
+
 	return store.ListCardsOptions{
-		SetID: q.Get("set_id"),
-		Sort:  sort,
-		Dir:   dir,
-		Page:  page,
-		Size:  size,
+		SetID:        strings.TrimSpace(q.Get("set_id")),
+		Type:         strings.TrimSpace(q.Get("type")),
+		Rarity:       strings.TrimSpace(q.Get("rarity")),
+		Domain:       strings.TrimSpace(q.Get("domain")),
+		Tag:          strings.TrimSpace(q.Get("tag")),
+		Energy:       energy,
+		Might:        might,
+		Power:        power,
+		AlternateArt: altArt,
+		Overnumbered: overnumbered,
+		Signature:    signature,
+		Sort:         sort,
+		Dir:          dir,
+		Page:         page,
+		Size:         size,
 	}, nil
 }
 
@@ -106,36 +140,24 @@ func parseOptionalInt(value, name string) (int, error) {
 	return n, nil
 }
 
-// writeSearchResponse writes the search-response shape
-// (items, total, page, size, pages) with the supplied rows and
-// total. The page/size in the response are normalised to the
-// store's clamping (1, 50, 100) so the client can rely on the
-// values it sees.
-func writeSearchResponse(w http.ResponseWriter, rows []*store.CardRow, total int, opts store.ListCardsOptions) {
-	items := make([]json.RawMessage, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, row.Payload)
+func parseOptionalIntPtr(value, name string) (*int, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
 	}
-	page := opts.Page
-	if page < 1 {
-		page = 1
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return nil, fmt.Errorf("%s must be an integer", name)
 	}
-	size := opts.Size
-	if size < 1 {
-		size = 50
+	return &n, nil
+}
+
+func parseOptionalBoolPtr(value, name string) (*bool, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
 	}
-	if size > 100 {
-		size = 100
+	b, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		return nil, fmt.Errorf("%s must be a boolean", name)
 	}
-	pages := 0
-	if size > 0 {
-		pages = (total + size - 1) / size
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"items": items,
-		"total": total,
-		"page":  page,
-		"size":  size,
-		"pages": pages,
-	})
+	return &b, nil
 }

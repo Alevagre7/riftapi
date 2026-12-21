@@ -1,65 +1,62 @@
 // Package api implements the HTTP surface of riftapi. The handlers
-// mirror the card data shape from the upstream gallery.
-// (the source of truth for the wire format).
-//
-// The package is laid out by endpoint family:
-//
-//   - server.go     — Server type, NewServer, Routes. Owns the
-//     dependency on the store.
-//   - middleware.go — CORS middleware.
-//   - helpers.go    — writeJSON / writeError response helpers.
-//   - health.go     — GET /, GET /health.
-//   - cards.go      — GET /cards/* handlers (name, riftbound, by id,
-//     list, search).
-//   - index.go      — GET /index/* handlers (card-names and friends).
-//
-// Handlers are thin: they read from the store, pass the stored JSON
-// payload through, and apply the appropriate query parameters. There
-// is no in-memory cache; SQLite's WAL mode is fast enough for the
-// scale (≈1,200 rows) and removes a whole class of staleness bugs.
+// mirror the card data shape from the upstream gallery (the source of
+// truth for the wire format).
 package api
 
 import (
+	"log/slog"
 	"net/http"
 
+	healthcheck "github.com/xalevagre7/riftapi/internal/health"
 	"github.com/xalevagre7/riftapi/internal/store"
 )
 
+// DefaultSyncMinCardCount is the default minimum number of Cards the
+// published Snapshot must contain for /health to report status "ok".
+const DefaultSyncMinCardCount = 1100
+
 // Server is the API's HTTP surface. One Server per process; it holds
-// the store and the wired routes. There is no global state.
+// the store, health evaluator, logger, and wired routes. There is no
+// global mutable state.
 type Server struct {
-	store            *store.Store
-	syncMinCardCount int
+	store  *store.Store
+	health healthcheck.Checker
+	logger *slog.Logger
 }
 
-// NewServer returns a Server backed by s. The store must already be
-// Open()ed; the Server does not own its lifecycle (the binary
-// entry-point closes it on shutdown).
+// NewServer returns a Server backed by s using DefaultSyncMinCardCount.
+// The store must already be Open()ed; the Server does not own its lifecycle.
 func NewServer(s *store.Store) *Server {
-	return NewServerWithMinCardCount(s, SyncMinCardCount)
+	return NewServerWithMinCardCount(s, DefaultSyncMinCardCount)
 }
 
 // NewServerWithMinCardCount wires the health threshold into the server
-// instance. Keeping it on the server means a running API does not read a
-// mutable package global, and the API can use the same threshold as the
-// scraper configuration.
+// instance via internal/health's Checker interface.
 func NewServerWithMinCardCount(s *store.Store, minCardCount int) *Server {
-	if minCardCount < 0 {
-		minCardCount = 0
+	return &Server{
+		store:  s,
+		health: healthcheck.NewThresholdChecker(minCardCount),
+		logger: slog.Default(),
 	}
-	return &Server{store: s, syncMinCardCount: minCardCount}
 }
 
-// Routes returns the http.Handler for the API. Use it as the
-// http.Server.Handler; the Server has no other state. CORS is
-// applied as the outermost layer so every response (including error
-// responses from inner handlers) carries the headers.
+// WithLogger configures the structured logger used by middleware and handlers.
+// Passing nil keeps the current logger.
+func (s *Server) WithLogger(logger *slog.Logger) *Server {
+	if logger != nil {
+		s.logger = logger
+	}
+	return s
+}
+
+// Routes returns the http.Handler for the API. CORS is applied as the
+// outermost layer so every response (including errors) carries CORS headers.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.root)
-	mux.HandleFunc("GET /health", s.health)
+	mux.HandleFunc("GET /health", s.healthHandler)
 	s.registerCardRoutes(mux)
 	s.registerSetRoutes(mux)
 	s.registerIndexRoutes(mux)
-	return corsMiddleware(mux)
+	return corsMiddleware(loggingMiddleware(s.logger, mux))
 }

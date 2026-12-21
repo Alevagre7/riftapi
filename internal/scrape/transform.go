@@ -350,20 +350,18 @@ func parseStat(stat *galleryStat) (int, bool, error) {
 
 // --- text helpers ----------------------------------------------------------
 
-// htmlTagRE matches an HTML opening or closing tag. The non-greedy
-// match is intentional: a card with `<p>a</p> <p>b</p>` should become
-// `a b`, not lose its content.
+// blockHTMLTagRE matches block-level and break HTML tags so adjacent blocks
+// separate cleanly with a space (e.g. "<p>a</p><p>b</p>" -> "a b").
+var blockHTMLTagRE = regexp.MustCompile(`(?i)</?(?:p|div|br|li|tr|h[1-6]|blockquote)\b[^>]*>`)
+
+// htmlTagRE matches any remaining inline HTML tag.
 var htmlTagRE = regexp.MustCompile(`<[^>]*>`)
 
-// htmlEntityRE matches the small set of entities the upstream emits
-// inside card text. The full HTML5 set is large; this is the subset
-// the gallery has been observed to use (per
-// docs/research/playriftbound-card-gallery.md §2).
-// stripHTML removes HTML tags and decodes the common entities from s.
-// Runs of whitespace (including those left by stripped tags) are
-// collapsed to a single space and the result is trimmed. Suitable
-// for the text.plain field.
+// stripHTML removes HTML tags and decodes HTML entities from s. Block and break
+// tags are replaced with spaces so adjacent blocks do not run together, while
+// inline tags are stripped cleanly. Runs of whitespace are collapsed and trimmed.
 func stripHTML(s string) string {
+	s = blockHTMLTagRE.ReplaceAllString(s, " ")
 	s = htmlTagRE.ReplaceAllString(s, "")
 	s = html.UnescapeString(s)
 	return strings.Join(strings.Fields(s), " ")

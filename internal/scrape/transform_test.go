@@ -289,6 +289,31 @@ func TestTransformCard_PlainTextStripsHTML(t *testing.T) {
 	}
 }
 
+func TestTransformCard_PlainTextSeparatesAdjacentBlockTags(t *testing.T) {
+	tests := []struct {
+		name string
+		html string
+		want string
+	}{
+		{"adjacent paragraphs", `<p>a</p><p>b</p>`, "a b"},
+		{"inline bold before period", `<p><strong>Reaction</strong>.</p>`, "Reaction."},
+		{"div and br", `<div>first</div><p>second<br/>third</p>`, "first second third"},
+		{"entities decoded", `<p>Tom &amp; Jerry</p>`, "Tom & Jerry"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(buildCardJSON(), `<p>Counter a spell.</p>`, tc.html, 1)
+			card, err := scrape.TransformCard([]byte(raw), map[string]int{"OGN": 298})
+			if err != nil {
+				t.Fatalf("TransformCard: %v", err)
+			}
+			if card.Text.Plain != tc.want {
+				t.Errorf("Plain = %q, want %q", card.Text.Plain, tc.want)
+			}
+		})
+	}
+}
+
 // --- nullable fields ------------------------------------------------------
 
 func TestTransformCard_NoEnergy(t *testing.T) {

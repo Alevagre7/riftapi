@@ -3,7 +3,7 @@ package scrape
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -14,39 +14,20 @@ import (
 )
 
 // Syncer orchestrates a full sync: fetch the upstream gallery, parse
-// it, transform each card, validate a candidate, and publish it to the store.
-// On failure it records only the latest Sync Attempt and (if configured) sends
-// a Telegram alert. A successful Run replaces the store's Gallery Snapshot
-// atomically with its successful attempt metadata.
-//
-// The Syncer owns no goroutines and is safe to run from a single
-// caller (the riftapi-scraper binary, in our case).
+// it, transform each card, enforce Spoiler Season thresholds, and publish
+// the candidate atomically to the store. Structural invariants (non-empty
+// cards, no duplicate Riftbound IDs) are enforced inside Store.SyncSnapshot.
+// On failure it records only the latest Sync Attempt and sends an alert.
+// On success with card changes it logs and alerts the snapshot diff summary.
 type Syncer struct {
-	// Store is the local SQLite store the syncer writes to. Required.
-	Store *store.Store
-
-	// Client fetches the upstream gallery HTML. Required.
-	Client *Client
-
-	// Alert is the destination for failure notifications. The Noop
-	// sender is a fine default.
-	Alert health.AlertSender
-
-	// MinCount is the minimum number of successfully transformed Cards the
-	// candidate must contain. Below this threshold the syncer treats the run
-	// as a failure (typically a sign that the upstream page structure changed).
-	// The default in the riftapi config is 1100.
+	Store    *store.Store
+	Client   *Client
+	Alert    health.AlertSender
+	Logger   *slog.Logger
 	MinCount int
-
-	// Required is the list of riftbound_ids that must be present in the
-	// validated candidate for the sync to be considered successful. Acts as a
-	// stronger sanity check than MinCount alone. Empty means "no required cards."
 	Required []string
 }
 
-// snapshotCandidate is the complete in-memory Gallery Snapshot prepared by
-// a Sync Attempt. Its domain values are validated before publication; the
-// store owns persistence encoding and row construction.
 type snapshotCandidate struct {
 	Cards     []*domain.Card
 	Sets      []*domain.Set
@@ -54,10 +35,7 @@ type snapshotCandidate struct {
 	BuildID   string
 }
 
-// Run executes one Sync Attempt. The returned error is also reflected in the
-// latest attempt state and (if Alert is configured) sent to Telegram.
-// On success, Cards, Sets, Snapshot metadata, and successful attempt metadata
-// are committed together.
+// Run executes one Sync Attempt.
 func (s *Syncer) Run(ctx context.Context) error {
 	if s.Store == nil {
 		return fmt.Errorf("syncer: Store is required")
@@ -67,6 +45,9 @@ func (s *Syncer) Run(ctx context.Context) error {
 	}
 	if s.Alert == nil {
 		s.Alert = health.NoopSender{}
+	}
+	if s.Logger == nil {
+		s.Logger = slog.Default()
 	}
 
 	body, err := s.Client.Fetch(ctx)
@@ -79,45 +60,58 @@ func (s *Syncer) Run(ctx context.Context) error {
 		return s.fail(ctx, fmt.Errorf("parse: %w", err))
 	}
 	candidate := s.buildCandidate(page)
-	if err := validateCandidate(candidate, s.MinCount, s.Required); err != nil {
+	if err := validateThresholds(candidate, s.MinCount, s.Required); err != nil {
 		return s.fail(ctx, err)
 	}
 
-	if err := s.Store.SyncSnapshot(ctx, candidate.Cards, candidate.Sets, store.SnapshotMetadata{
+	diff, err := s.Store.SyncSnapshot(ctx, candidate.Cards, candidate.Sets, store.SnapshotMetadata{
 		BuildID: candidate.BuildID,
-	}); err != nil {
+	})
+	if err != nil {
 		return s.fail(ctx, fmt.Errorf("sync snapshot: %w", err))
 	}
-	log.Printf("sync ok: %d cards", candidate.CardCount)
+
+	summary := diff.Summary()
+	s.Logger.Info("sync ok",
+		"cards", candidate.CardCount,
+		"added", len(diff.Added),
+		"updated", len(diff.Updated),
+		"removed", len(diff.Removed),
+		"diff", summary,
+	)
+
+	if diff.Changed() {
+		alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		msg := truncateAlert(fmt.Sprintf("riftapi sync ok: %d cards (%s)", candidate.CardCount, summary))
+		if alertErr := s.Alert.Send(alertCtx, msg); alertErr != nil {
+			s.Logger.Warn("sync diff alert failed", "err", alertErr)
+		}
+	}
 	return nil
 }
 
-// fail records the error as the latest Sync Attempt, sends a Telegram alert if
-// configured, and returns the original causal error. Failure recording and
-// alerting are deliberately outside the publication transaction.
 func (s *Syncer) fail(_ context.Context, err error) error {
-	log.Printf("sync failed: %v", err)
-	// The caller's context is often the one that timed out. Use a short,
-	// independent context so the failure state and alert still have a
-	// chance to be recorded after an upstream timeout or cancellation.
+	s.Logger.Error("sync failed", "err", err)
 	failureCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if markErr := s.Store.State().MarkFailed(failureCtx, err); markErr != nil {
-		log.Printf("mark failed attempt: %v", markErr)
+	if markErr := s.Store.MarkSyncFailed(failureCtx, err); markErr != nil {
+		s.Logger.Error("mark failed attempt", "err", markErr)
 	}
-	message := fmt.Sprintf("riftapi sync failed: %v", err)
-	if len(message) > 4000 {
-		message = message[:4000] + "…"
-	}
+	message := truncateAlert(fmt.Sprintf("riftapi sync failed: %v", err))
 	if alertErr := s.Alert.Send(failureCtx, message); alertErr != nil {
-		log.Printf("alert send failed: %v", alertErr)
+		s.Logger.Warn("alert send failed", "err", alertErr)
 	}
 	return err
 }
 
-// buildCandidate transforms every card independently and keeps the valid
-// domain Cards. A malformed individual Card is tolerated; whole-candidate
-// validation below decides whether the surviving Cards are publishable.
+func truncateAlert(msg string) string {
+	if len(msg) > 4000 {
+		return msg[:4000] + "…"
+	}
+	return msg
+}
+
 func (s *Syncer) buildCandidate(page *Page) *snapshotCandidate {
 	candidate := &snapshotCandidate{
 		Cards:   make([]*domain.Card, 0, len(page.CardJSONs)),
@@ -127,7 +121,7 @@ func (s *Syncer) buildCandidate(page *Page) *snapshotCandidate {
 	for i, raw := range page.CardJSONs {
 		card, err := TransformCard(raw, page.CollectorMaxBySet)
 		if err != nil {
-			log.Printf("skip malformed card %d: %v", i, err)
+			s.Logger.Warn("skip malformed card", "index", i, "err", err)
 			continue
 		}
 		candidate.Cards = append(candidate.Cards, card)
@@ -156,28 +150,23 @@ func (s *Syncer) buildCandidate(page *Page) *snapshotCandidate {
 	return candidate
 }
 
-func validateCandidate(candidate *snapshotCandidate, minCount int, required []string) error {
-	if candidate == nil || len(candidate.Cards) == 0 {
-		return fmt.Errorf("candidate contains no cards")
-	}
+// validateThresholds enforces only Spoiler Season thresholds (MinCount and
+// Required card IDs). Structural invariants (non-empty cards, duplicate IDs)
+// live in Store.SyncSnapshot.
+func validateThresholds(candidate *snapshotCandidate, minCount int, required []string) error {
 	if minCount > 0 && len(candidate.Cards) < minCount {
 		return fmt.Errorf("only %d cards parsed, want >= %d", len(candidate.Cards), minCount)
 	}
-
-	seen := make(map[string]struct{}, len(candidate.Cards))
+	if len(required) == 0 {
+		return nil
+	}
+	present := make(map[string]struct{}, len(candidate.Cards))
 	for _, card := range candidate.Cards {
-		id := strings.ToLower(strings.TrimSpace(card.RiftboundID))
-		if id == "" {
-			return fmt.Errorf("candidate card has empty Riftbound ID")
-		}
-		if _, exists := seen[id]; exists {
-			return fmt.Errorf("duplicate Riftbound ID %q in candidate", card.RiftboundID)
-		}
-		seen[id] = struct{}{}
+		present[strings.ToLower(strings.TrimSpace(card.RiftboundID))] = struct{}{}
 	}
 	for _, requiredID := range required {
 		id := strings.ToLower(strings.TrimSpace(requiredID))
-		if _, ok := seen[id]; !ok {
+		if _, ok := present[id]; !ok {
 			return fmt.Errorf("required card %s missing", requiredID)
 		}
 	}

@@ -18,20 +18,24 @@ The JSON shape is the natural shape of the data on `playriftbound.com/en-us/card
 |---|---|---|
 | GET | `/` | API info, Legal Jibber Jabber attribution. |
 | GET | `/health` | 200 when the store is reachable (healthy or degraded), 503 after a failed Sync Attempt or store error; response separates `snapshot` and `last_attempt`. |
-| GET | `/cards` | Paginated, sortable (`name`, `collector_number`, `set_id`), filterable by `set_id`. |
+| GET | `/cards` | Paginated, sortable (`name`, `collector_number`, `set_id`), composable filters: `set_id`, `type`, `rarity`, `domain`, `energy`, `might`, `power`, `tag`, `alternate_art`, `overnumbered`, `signature`. |
+| GET | `/cards/random` | Returns one card chosen uniformly at random (`Cache-Control: no-store`). |
+| GET | `/cards/variants/{riftbound_id}` | Groups all cards sharing the target card's `set_id` and `collector_number`. |
 | GET | `/cards/{id}` | Lookup by `riftbound_id` (e.g. `ogn-011`). |
-| GET | `/cards/name?fuzzy=X` / `?exact=X` | Name search. |
+| GET | `/cards/name?fuzzy=X` / `?exact=X` | Name search (LIKE substring with wildcard escaping or case-insensitive exact match). |
 | GET | `/cards/riftbound/{id}` | Lookup by `riftbound_id`, returns an array. |
-| GET | `/cards/search?query=X` | Full-text search on `text.plain` (case-insensitive substring; FTS5 is a future optimisation). |
+| GET | `/cards/search?query=X` | Ranked SQLite FTS5 search across `name`, `clean_name`, and `text.plain` (with safe query escaping and all composable `GET /cards` filters). |
 | GET | `/cards/tcgplayer/{id}` | Always 404 — external-service IDs are not present in the upstream data (see ADR-0001). |
 | GET | `/sets` | Paginated. |
 | GET | `/sets/{id}` | Always 404 — the project does not generate opaque internal IDs for sets. |
 | GET | `/sets/set-id/{set_id}` | Lookup by upstream set code (e.g. `ogn`). |
 | GET | `/sets/tcgplayer/{id}` / `/sets/cardmarket/{id}` | Always 404. |
 | GET | `/index/card-names` | All card names, sorted. |
+| GET | `/index/keywords` | Distinct `[Keyword]` tokens extracted from card `text.plain`, sorted. |
 | GET | `/index/{types,supertypes,rarities,artists,energy,might,power}` | Distinct values of the field across all cards. |
 | GET | `/index/{domains,tags}` | Distinct values from JSON array fields. |
-| GET | `/index/keywords` | Not implemented (would require parsing `[Keyword]` tokens out of card text). |
+
+All deterministic read endpoints (`/cards*` except `/cards/random`, `/sets*`, `/index*`) emit snapshot-derived `ETag` and `Last-Modified` headers and answer matching conditional requests with `304 Not Modified`.
 
 CORS is open by default.
 
@@ -63,6 +67,10 @@ set -a; . ./.env; set +a
 mkdir -p data
 # 6. One-shot sync against live upstream.
 RIFTAPI_DATABASE_PATH=./data/riftapi.db ./bin/riftapi-scraper
+# Or run the built-in daily wall-clock scheduler (uses TZ, default UTC; embeds tzdata):
+RIFTAPI_DATABASE_PATH=./data/riftapi.db TZ=Europe/Madrid ./bin/riftapi-scraper --schedule 03:00
+# Check the scheduler heartbeat (/tmp/scheduler-alive < 120s old):
+./bin/riftapi-scraper --healthcheck
 # 7. Run the API.
 RIFTAPI_DATABASE_PATH=./data/riftapi.db ./bin/riftapi
 # 8. Hit it.

@@ -3,14 +3,8 @@ package api
 import (
 	"net/http"
 
-	"github.com/xalevagre7/riftapi/internal/domain"
 	healthcheck "github.com/xalevagre7/riftapi/internal/health"
 )
-
-// SyncMinCardCount is the default minimum number of Cards the published
-// Snapshot must contain for /health to report status "ok". A successful
-// publication below this threshold remains degraded/200.
-var SyncMinCardCount = 1100
 
 // root handles GET /. It returns a tiny JSON page describing the API
 // and including the Riot "Legal Jibber Jabber" attribution that ADR-0001
@@ -27,43 +21,27 @@ func (s *Server) root(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// health handles GET /health. It retains top-level status and degraded fields
-// while grouping publication and attempt facts under nullable nested objects.
-// A failed latest attempt is error/503 even when the prior Snapshot remains
-// available and readable.
-func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	state, err := s.store.State().Get(r.Context())
+// healthHandler handles GET /health. It delegates the tri-state verdict
+// (ok/degraded/error, HTTP 200/503, degraded bool) to internal/health.Checker
+// and never leaks raw database errors on 503.
+func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
+	state, err := s.store.GetHealthState(r.Context())
 	if err != nil {
+		s.logger.Error("health state lookup failed", "method", r.Method, "path", r.URL.Path, "err", err)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status":       "error",
+			"status":       healthcheck.StatusError,
 			"degraded":     false,
 			"snapshot":     nil,
 			"last_attempt": nil,
-			"error":        err.Error(),
+			"error":        "database unavailable",
 		})
 		return
 	}
 
-	status := "degraded"
-	httpStatus := http.StatusOK
-	degraded := true
-	switch {
-	case state.LastAttempt != nil && state.LastAttempt.Status == domain.SyncStatusFailed:
-		status = "error"
-		httpStatus = http.StatusServiceUnavailable
-		degraded = false
-	case healthcheck.IsHealthy(state.Snapshot, state.LastAttempt, s.syncMinCardCount):
-		status = "ok"
-		degraded = false
-	case state.LastAttempt != nil && state.LastAttempt.Status != "" && state.LastAttempt.Status != domain.SyncStatusOK:
-		status = "error"
-		httpStatus = http.StatusServiceUnavailable
-		degraded = false
-	}
-
-	writeJSON(w, httpStatus, map[string]any{
-		"status":       status,
-		"degraded":     degraded,
+	verdict := s.health.Evaluate(state)
+	writeJSON(w, verdict.HTTPStatus, map[string]any{
+		"status":       verdict.Status,
+		"degraded":     verdict.Degraded,
 		"snapshot":     state.Snapshot,
 		"last_attempt": state.LastAttempt,
 	})

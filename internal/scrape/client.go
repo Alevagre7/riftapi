@@ -2,11 +2,11 @@ package scrape
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -14,6 +14,7 @@ import (
 const (
 	defaultClientTimeout = 30 * time.Second
 	maxResponseBytes     = 32 << 20
+	maxRetryAfter        = 30 * time.Second
 )
 
 // ClientConfig is the configuration for the HTTP client. Build it from
@@ -51,12 +52,12 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 }
 
-// Fetch GETs the card gallery and returns the response body. It
-// retries on 5xx responses and network errors with exponential
-// backoff (500ms, 1s, 2s, ...). It does NOT retry on 4xx (those
-// are caller errors). Returns the body as bytes on success.
+// Fetch GETs the card gallery and returns the response body. It retries on
+// network errors, per-request timeouts (while the caller's ctx remains live),
+// HTTP 429 (honoring Retry-After, capped at maxRetryAfter), and 5xx responses
+// with exponential backoff. It does NOT retry on other 4xx statuses.
 //
-// On retry exhaustion, return the last error wrapped with a
+// On retry exhaustion, returns the last error wrapped with a
 // "giving up after N attempts" prefix.
 func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -64,33 +65,20 @@ func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
 	}
 	url := c.URL()
 
-	var lastErr error
+	var (
+		lastErr    error
+		retryDelay time.Duration
+	)
 
 	for attempt := 0; attempt <= c.cfg.MaxRetries; attempt++ {
 		if attempt > 0 {
-			// Exponential backoff: 500ms, 1s, 2s, 4s, ... capped at
-			// 16s so a malformed or unusually large retry setting cannot
-			// overflow the duration calculation.
-			shift := attempt - 1
-			if shift > 5 {
-				shift = 5
+			wait := retryDelay
+			if wait <= 0 {
+				wait = backoffDelay(attempt)
 			}
-			wait := 500 * time.Millisecond * time.Duration(1<<shift)
-			// Small jitter of approximately ±10%.
-			jitter := time.Duration(rand.Int63n(int64(wait)/5)) - wait/10
-			wait += jitter
-
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				return nil, ctx.Err()
-			case <-timer.C:
+			retryDelay = 0
+			if err := sleepWithContext(ctx, wait); err != nil {
+				return nil, err
 			}
 		}
 
@@ -102,18 +90,23 @@ func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
+			// Only abort retries when the caller's parent context is done;
+			// a per-request http.Client.Timeout error must remain retryable.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			lastErr = fmt.Errorf("request failed: %w", err)
-			continue // retry on network / DNS / dial errors
+			continue
 		}
 
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		closeErr := resp.Body.Close()
 		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = fmt.Errorf("reading body: %w", readErr)
-			continue // retry on body read errors
+			continue
 		}
 		if closeErr != nil {
 			lastErr = fmt.Errorf("closing response body: %w", closeErr)
@@ -127,8 +120,13 @@ func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
 			return body, nil
 		}
 
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryDelay = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			lastErr = fmt.Errorf("unexpected status %d: %s", resp.StatusCode, responseSummary(body))
+			continue
+		}
+
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			// 4xx: caller error, do not retry.
 			return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, responseSummary(body))
 		}
 
@@ -139,8 +137,60 @@ func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
 	return nil, fmt.Errorf("giving up after %d attempts: %w", c.cfg.MaxRetries+1, lastErr)
 }
 
+func backoffDelay(attempt int) time.Duration {
+	shift := attempt - 1
+	if shift > 5 {
+		shift = 5
+	}
+	wait := 500 * time.Millisecond * time.Duration(1<<shift)
+	jitter := time.Duration(rand.Int63n(int64(wait)/5)) - wait/10
+	return wait + jitter
+}
+
+func parseRetryAfter(header string, now time.Time) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(header); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(header); err == nil {
+		d = t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+	} else {
+		return 0
+	}
+	if d > maxRetryAfter {
+		return maxRetryAfter
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // URL returns the gallery URL the client is configured to fetch.
-// Used by tests.
 func (c *Client) URL() string {
 	return c.cfg.BaseURL + "/en-us/card-gallery/"
 }

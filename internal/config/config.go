@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -131,6 +132,23 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid log level: %q", c.LogLevel)
 	}
 	return nil
+}
+
+// SlogLevel maps the configured log level name to a slog.Level.
+func (c *Config) SlogLevel() slog.Level {
+	if c == nil {
+		return slog.LevelInfo
+	}
+	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
 }
 
 func getEnvDefault(key, def string) string {

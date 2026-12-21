@@ -1,15 +1,12 @@
 // riftapi is the read-only HTTP API server. It serves the card data
 // from a local SQLite snapshot, populated by riftapi-scraper.
-//
-// The binary owns no secrets (no Telegram token, no upstream API key);
-// the only inputs are a database path, a bind address, and a port.
 package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -26,32 +23,35 @@ import (
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("config: %v", err)
+		slog.Error("config load failed", "err", err)
+		os.Exit(1)
 	}
 
-	// The --healthcheck flag is used by container and supervisor healthchecks
-	// to test whether the server is up. It makes a request to the
-	// local /health endpoint and exits 0 on 200, 1 on anything else.
-	// This is a separate path from the server itself — we don't open
-	// the store, we just probe the HTTP layer.
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: cfg.SlogLevel(),
+	}))
+	slog.SetDefault(logger)
+
 	if len(os.Args) > 1 && os.Args[1] == "--healthcheck" {
-		runHealthcheck(cfg)
+		runHealthcheck(cfg, logger)
 		return
 	}
 	if err := cfg.Validate(); err != nil {
-		log.Fatalf("config invalid: %v", err)
+		logger.Error("config invalid", "err", err)
+		os.Exit(1)
 	}
 
 	st, err := store.Open(context.Background(), cfg.DatabasePath)
 	if err != nil {
-		log.Fatalf("store.Open: %v", err)
+		logger.Error("store.Open failed", "err", err)
+		os.Exit(1)
 	}
 	defer func() { _ = st.Close() }()
 
 	addr := net.JoinHostPort(cfg.APIBind, strconv.Itoa(cfg.APIPort))
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           api.NewServerWithMinCardCount(st, cfg.SyncMinCardCount).Routes(),
+		Handler:           api.NewServerWithMinCardCount(st, cfg.SyncMinCardCount).WithLogger(logger).Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -60,7 +60,7 @@ func main() {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		log.Printf("riftapi listening on %s (db=%s)", addr, cfg.DatabasePath)
+		logger.Info("riftapi listening", "addr", addr, "db", cfg.DatabasePath, "log_level", cfg.LogLevel)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
@@ -71,22 +71,19 @@ func main() {
 
 	select {
 	case sig := <-sigCh:
-		log.Printf("received %s, shutting down", sig)
+		logger.Info("received signal, shutting down", "signal", sig.String())
 	case err := <-serverErr:
-		log.Printf("server error: %v", err)
+		logger.Error("server error", "err", err)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown: %v", err)
+		logger.Error("shutdown failed", "err", err)
 	}
 }
 
-// runHealthcheck probes the local /health endpoint and exits 0 on
-// 200, 1 otherwise. It is intended for container and supervisor probes,
-// not interactive use.
-func runHealthcheck(cfg *config.Config) {
+func runHealthcheck(cfg *config.Config, logger *slog.Logger) {
 	host := cfg.APIBind
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
@@ -95,12 +92,12 @@ func runHealthcheck(cfg *config.Config) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
-		log.Printf("healthcheck: %v", err)
+		logger.Error("healthcheck failed", "err", err)
 		os.Exit(1)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("healthcheck: status %d", resp.StatusCode)
+		logger.Error("healthcheck unhealthy", "status", resp.StatusCode)
 		os.Exit(1)
 	}
 	os.Exit(0)

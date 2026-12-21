@@ -1,17 +1,25 @@
 package store
 
-// normalizePagination applies the common list defaults and calculates a safe
-// offset. An absurdly large page should produce an empty page, not wrap the
-// integer multiplication and accidentally return the first page.
-func normalizePagination(page, size int) (int, int, int) {
-	if page < 1 {
-		page = 1
+// DefaultPageSize and MaxPageSize define the canonical list pagination limits.
+const (
+	DefaultPage     = 1
+	DefaultPageSize = 50
+	MaxPageSize     = 100
+)
+
+// NormalizePagination applies the common list defaults (page 1, size 50,
+// max 100) and calculates a safe offset. An absurdly large page produces an
+// empty page instead of overflowing integer multiplication and wrapping to
+// page 1.
+func NormalizePagination(page, size int) (int, int, int) {
+	if page < DefaultPage {
+		page = DefaultPage
 	}
 	if size < 1 {
-		size = 50
+		size = DefaultPageSize
 	}
-	if size > 100 {
-		size = 100
+	if size > MaxPageSize {
+		size = MaxPageSize
 	}
 	maxInt := int(^uint(0) >> 1)
 	offset := maxInt

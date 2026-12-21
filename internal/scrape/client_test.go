@@ -243,3 +243,85 @@ func TestClient_Fetch_4xxNoRetry(t *testing.T) {
 		t.Errorf("expected 1 call (no retry on 4xx), got %d", n)
 	}
 }
+
+func TestClient_Fetch_RetriesPerRequestTimeout(t *testing.T) {
+	t.Parallel()
+
+	var callCount int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&callCount, 1)
+		if n == 1 {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("recovered after timeout"))
+	}))
+	defer srv.Close()
+
+	client := scrape.NewClient(scrape.ClientConfig{
+		BaseURL:    srv.URL,
+		UserAgent:  "test/1.0",
+		Timeout:    50 * time.Millisecond,
+		MaxRetries: 2,
+	})
+
+	// Parent context has plenty of headroom — only http.Client.Timeout fires on attempt 1.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	body, err := client.Fetch(ctx)
+	if err != nil {
+		t.Fatalf("expected retry after per-request timeout, got error: %v", err)
+	}
+	if string(body) != "recovered after timeout" {
+		t.Errorf("body = %q, want recovered after timeout", string(body))
+	}
+	if n := atomic.LoadInt32(&callCount); n != 2 {
+		t.Errorf("expected 2 calls, got %d", n)
+	}
+}
+
+func TestClient_Fetch_Retries429HonoringRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	var callCount int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := atomic.AddInt32(&callCount, 1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("slow down"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok after 429"))
+	}))
+	defer srv.Close()
+
+	client := scrape.NewClient(scrape.ClientConfig{
+		BaseURL:    srv.URL,
+		UserAgent:  "test/1.0",
+		Timeout:    5 * time.Second,
+		MaxRetries: 1,
+	})
+
+	start := time.Now()
+	body, err := client.Fetch(context.Background())
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Fetch after 429: %v", err)
+	}
+	if string(body) != "ok after 429" {
+		t.Errorf("body = %q, want ok after 429", string(body))
+	}
+	if n := atomic.LoadInt32(&callCount); n != 2 {
+		t.Errorf("expected 2 calls, got %d", n)
+	}
+	if elapsed < 900*time.Millisecond {
+		t.Errorf("Retry-After was not honored: elapsed %v < 900ms", elapsed)
+	}
+}

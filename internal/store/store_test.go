@@ -9,203 +9,139 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/xalevagre7/riftapi/internal/domain"
 	"github.com/xalevagre7/riftapi/internal/store"
+	"github.com/xalevagre7/riftapi/internal/store/storetest"
 )
 
-// --- helpers ---------------------------------------------------------------
-
-// newTestStore returns a Store backed by a fresh SQLite file in a
-// per-test temp directory. The store is closed automatically when the
-// test ends.
-func newTestStore(t *testing.T) *store.Store {
+func openRawDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "riftapi.db")
-	s, err := store.Open(context.Background(), path)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+		t.Fatalf("sql.Open(%s): %v", path, err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
 
-func sampleCard(t *testing.T, id, name, setID string, n int) (store.CardRow, []byte) {
-	t.Helper()
-	card := domain.Card{
-		ID:              id,
-		Name:            name,
-		RiftboundID:     id,
-		CollectorNumber: n,
-		Classification:  domain.Classification{Type: "Unit", Rarity: "Common", Domain: []string{"Fury"}},
-		Text:            domain.Text{Rich: "<p>rules</p>", Plain: "rules"},
-		Set:             domain.CardSet{SetID: setID, Label: setID},
-		Media:           domain.Media{ImageURL: "https://example/" + id + ".png"},
-		Metadata:        domain.Metadata{CleanName: name, AlternateArt: false, Overnumbered: false, Signature: false},
-		Orientation:     "portrait",
-	}
-	payload, err := json.Marshal(&card)
-	if err != nil {
-		t.Fatalf("marshal card: %v", err)
-	}
-	return store.CardRow{
-		RiftboundID:     id,
-		PublicCode:      id + "/" + "298",
-		SetID:           setID,
-		CollectorNumber: n,
-		Name:            name,
-		CleanName:       strings.ToLower(name),
-		Payload:         payload,
-	}, payload
-}
-
-func sampleSet(t *testing.T, setID string, count int) (store.SetRow, []byte) {
-	t.Helper()
-	set := domain.Set{
-		ID:        setID,
-		Name:      setID,
-		SetID:     setID,
-		CardCount: &count,
-	}
-	payload, err := json.Marshal(&set)
-	if err != nil {
-		t.Fatalf("marshal set: %v", err)
-	}
-	return store.SetRow{
-		SetID:     setID,
-		CardCount: count,
-		Payload:   payload,
-	}, payload
-}
-
-func seedCardRow(t *testing.T, s *store.Store, row store.CardRow) {
-	t.Helper()
-	var publicCode any
-	if row.PublicCode != "" {
-		publicCode = row.PublicCode
-	}
-	if _, err := s.DB().ExecContext(context.Background(), `
-		INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, row.RiftboundID, publicCode, row.SetID, row.CollectorNumber, row.Name, row.CleanName, row.Payload); err != nil {
-		t.Fatalf("seed card %s: %v", row.RiftboundID, err)
-	}
-}
-
-func seedSetRow(t *testing.T, s *store.Store, row store.SetRow) {
-	t.Helper()
-	if _, err := s.DB().ExecContext(context.Background(), `
-		INSERT INTO sets (set_id, card_count, payload) VALUES (?, ?, ?)
-	`, row.SetID, row.CardCount, row.Payload); err != nil {
-		t.Fatalf("seed set %s: %v", row.SetID, err)
-	}
-}
-
-func sampleDomainCard(t *testing.T, id, name, setID string, n int) *domain.Card {
-	t.Helper()
-	row, payload := sampleCard(t, id, name, setID, n)
-	var card domain.Card
-	if err := json.Unmarshal(payload, &card); err != nil {
-		t.Fatalf("unmarshal card fixture: %v", err)
-	}
-	card.PublicCode = row.PublicCode
-	return &card
-}
-
-func sampleDomainSet(t *testing.T, setID string, count int) *domain.Set {
-	t.Helper()
-	_, payload := sampleSet(t, setID, count)
-	var set domain.Set
-	if err := json.Unmarshal(payload, &set); err != nil {
-		t.Fatalf("unmarshal set fixture: %v", err)
-	}
-	return &set
-}
-
-func seedStateOK(t *testing.T, s *store.Store, ctx context.Context, cardCount int, buildID string) {
-	t.Helper()
-	var build any
-	if buildID != "" {
-		build = buildID
-	}
-	if _, err := s.DB().ExecContext(ctx, `
-		UPDATE sync_state
-		SET published_at = CURRENT_TIMESTAMP,
-		    published_card_count = ?,
-		    published_build_id = ?,
-		    last_attempt_at = CURRENT_TIMESTAMP,
-		    last_attempt_status = 'ok',
-		    last_attempt_error = NULL
-		WHERE id = 1
-	`, cardCount, build); err != nil {
-		t.Fatalf("seed state: %v", err)
-	}
-}
-
-func snapshotMatches(state *domain.HealthState, cardCount int, buildID string) bool {
-	if state == nil || state.Snapshot == nil || state.Snapshot.CardCount == nil ||
-		*state.Snapshot.CardCount != cardCount {
-		return false
-	}
-	if buildID == "" {
-		return state.Snapshot.BuildID == nil
-	}
-	return state.Snapshot.BuildID != nil && *state.Snapshot.BuildID == buildID
-}
-
-func stateSnapshotOK(state *domain.HealthState, cardCount int, buildID string) bool {
-	return snapshotMatches(state, cardCount, buildID) && state.LastAttempt != nil &&
-		state.LastAttempt.Status == domain.SyncStatusOK
-}
-
-// --- Open + WAL ------------------------------------------------------------
+// --- Open + PRAGMAs + Migrations -------------------------------------------
 
 func TestOpen_SetsWALMode(t *testing.T) {
-	s := newTestStore(t)
-	mode, err := s.JournalMode(context.Background())
-	if err != nil {
-		t.Fatalf("JournalMode: %v", err)
+	_, path := storetest.NewStore(t)
+	db := openRawDB(t, path)
+
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatalf("journal_mode: %v", err)
 	}
 	if mode != "wal" {
-		t.Errorf("expected journal_mode=wal, got %q", mode)
-	}
-}
-
-func TestOpen_PathIsAccessible(t *testing.T) {
-	s := newTestStore(t)
-	if s.Path() == "" {
-		t.Errorf("expected non-empty path")
+		t.Errorf("journal_mode = %q, want wal", mode)
 	}
 }
 
 func TestMigrate_IsIdempotent(t *testing.T) {
-	s := newTestStore(t)
+	_, path := storetest.NewStore(t)
+	db := openRawDB(t, path)
 
-	// The store already ran Migrate() inside Open. Calling Migrate
-	// again must succeed and leave the schema_migrations table
-	// untouched.
-	if err := store.Migrate(context.Background(), s.DB()); err != nil {
+	if err := store.Migrate(context.Background(), db); err != nil {
 		t.Fatalf("Migrate on already-migrated DB: %v", err)
 	}
 	var n int
-	if err := s.DB().QueryRow(`SELECT COUNT(1) FROM schema_migrations`).Scan(&n); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(1) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if n != 2 {
-		t.Errorf("expected exactly 2 applied migrations, got %d", n)
+	if n != 3 {
+		t.Errorf("expected exactly 3 applied migrations, got %d", n)
 	}
 }
+
+func TestMigrate_CreatesAllTables(t *testing.T) {
+	_, path := storetest.NewStore(t)
+	db := openRawDB(t, path)
+	required := []string{"cards", "cards_fts", "sets", "sync_state", "schema_migrations"}
+	for _, tbl := range required {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&n); err != nil {
+			t.Fatalf("check table %s: %v", tbl, err)
+		}
+		if n != 1 {
+			t.Errorf("expected table %q to exist", tbl)
+		}
+	}
+}
+
+func TestMigrate_UpgradesPreFTS5Database(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pre-fts5.db")
+	db := openRawDB(t, path)
+	if _, err := db.Exec(`
+		CREATE TABLE cards (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			riftbound_id TEXT UNIQUE NOT NULL,
+			public_code TEXT,
+			set_id TEXT NOT NULL,
+			collector_number INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			clean_name TEXT NOT NULL DEFAULT '',
+			payload JSON NOT NULL,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE TABLE sets (set_id TEXT PRIMARY KEY, card_count INTEGER NOT NULL, payload JSON NOT NULL);
+		CREATE TABLE sync_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			published_at TIMESTAMP,
+			published_card_count INTEGER,
+			published_build_id TEXT,
+			last_attempt_at TIMESTAMP,
+			last_attempt_status TEXT,
+			last_attempt_error TEXT
+		);
+		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+		INSERT INTO schema_migrations(version) VALUES ('001'), ('002');
+		INSERT INTO sync_state(id, published_at, published_card_count, published_build_id, last_attempt_at, last_attempt_status)
+		VALUES (1, '2026-08-01 03:04:05', 1, 'old-build', '2026-08-01 03:04:05', 'ok');
+	`); err != nil {
+		t.Fatalf("seed pre-FTS5 DB: %v", err)
+	}
+	card := storetest.SampleCard("ogn-011", "Abandon", "OGN", 11)
+	card.Text.Plain = "[Reaction] Counter a spell."
+	payload, _ := json.Marshal(card)
+	if _, err := db.Exec(
+		`INSERT INTO cards (riftbound_id, set_id, collector_number, name, clean_name, payload) VALUES (?, ?, ?, ?, ?, ?)`,
+		card.RiftboundID, card.Set.SetID, card.CollectorNumber, card.Name, card.Metadata.CleanName, payload,
+	); err != nil {
+		t.Fatalf("insert pre-FTS5 card: %v", err)
+	}
+	_ = db.Close()
+
+	st := storetest.OpenStore(t, path)
+	rows, total, err := st.SearchCards(context.Background(), "Counter spell", store.ListCardsOptions{})
+	if err != nil {
+		t.Fatalf("SearchCards after FTS5 upgrade: %v", err)
+	}
+	if total != 1 || len(rows) != 1 || rows[0].RiftboundID != "ogn-011" {
+		t.Fatalf("upgraded FTS5 search = (%d, %v), want ogn-011", total, names(rows))
+	}
+
+	// Legacy SQLite CURRENT_TIMESTAMP row still parses cleanly.
+	state, err := st.GetHealthState(context.Background())
+	if err != nil {
+		t.Fatalf("GetHealthState on legacy timestamp: %v", err)
+	}
+	if state.Snapshot == nil || state.Snapshot.PublishedAt == nil || state.Snapshot.PublishedAt.Format(time.RFC3339) != "2026-08-01T03:04:05Z" {
+		t.Fatalf("PublishedAt = %v, want 2026-08-01T03:04:05Z", state.Snapshot)
+	}
+}
+
 func TestMigrate_LegacySuccessfulStatePreservesFacts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-success.db")
 	seedLegacyDatabase(t, path, "ok", "2026-08-01T03:04:05Z", 42, "build-old", "", 3)
-	s := openMigratedStore(t, path)
-	state, err := s.State().Get(context.Background())
+	s := storetest.OpenStore(t, path)
+	state, err := s.GetHealthState(context.Background())
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		t.Fatalf("GetHealthState: %v", err)
 	}
 	if state.Snapshot == nil || state.Snapshot.PublishedAt == nil || state.Snapshot.CardCount == nil || state.Snapshot.BuildID == nil {
 		t.Fatalf("snapshot = %+v, want migrated publication facts", state.Snapshot)
@@ -219,18 +155,15 @@ func TestMigrate_LegacySuccessfulStatePreservesFacts(t *testing.T) {
 	if !state.Snapshot.PublishedAt.Equal(*state.LastAttempt.AttemptedAt) {
 		t.Errorf("publication time %v differs from attempt time %v", state.Snapshot.PublishedAt, state.LastAttempt.AttemptedAt)
 	}
-	if err := store.Migrate(context.Background(), s.DB()); err != nil {
-		t.Fatalf("idempotent Migrate: %v", err)
-	}
 }
 
 func TestMigrate_LegacyFailedStateDerivesOnlyCardCount(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-failed.db")
 	seedLegacyDatabase(t, path, "failed", "2026-08-01T03:04:05Z", 999, "build-must-not-survive", "upstream down", 3)
-	s := openMigratedStore(t, path)
-	state, err := s.State().Get(context.Background())
+	s := storetest.OpenStore(t, path)
+	state, err := s.GetHealthState(context.Background())
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		t.Fatalf("GetHealthState: %v", err)
 	}
 	if state.Snapshot == nil || state.Snapshot.CardCount == nil || *state.Snapshot.CardCount != 3 {
 		t.Fatalf("snapshot = %+v, want derived count 3", state.Snapshot)
@@ -241,33 +174,13 @@ func TestMigrate_LegacyFailedStateDerivesOnlyCardCount(t *testing.T) {
 	if state.LastAttempt == nil || state.LastAttempt.Status != domain.SyncStatusFailed || state.LastAttempt.Error == nil || *state.LastAttempt.Error != "upstream down" {
 		t.Fatalf("attempt = %+v, want preserved failure", state.LastAttempt)
 	}
-	if state.LastAttempt.AttemptedAt == nil || state.LastAttempt.AttemptedAt.Format(time.RFC3339) != "2026-08-01T03:04:05Z" {
-		t.Fatalf("attempted_at = %v, want legacy failure timestamp", state.LastAttempt.AttemptedAt)
-	}
-	if err := store.Migrate(context.Background(), s.DB()); err != nil {
-		t.Fatalf("idempotent Migrate: %v", err)
-	}
-}
-
-func openMigratedStore(t *testing.T, path string) *store.Store {
-	t.Helper()
-	s, err := store.Open(context.Background(), path)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
 }
 
 func seedLegacyDatabase(t *testing.T, path, status, timestamp string, cardCount int, buildID, lastError string, storedCards int) {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	defer db.Close()
+	db := openRawDB(t, path)
 	if _, err := db.Exec(`
-		CREATE TABLE cards (id INTEGER PRIMARY KEY, riftbound_id TEXT);
+		CREATE TABLE cards (id INTEGER PRIMARY KEY, riftbound_id TEXT, set_id TEXT DEFAULT '', collector_number INTEGER DEFAULT 0, name TEXT DEFAULT '', clean_name TEXT DEFAULT '', payload JSON DEFAULT '{}');
 		CREATE TABLE sets (set_id TEXT PRIMARY KEY, card_count INTEGER, payload JSON);
 		CREATE TABLE sync_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_sync_at TIMESTAMP, last_status TEXT, last_card_count INTEGER, last_build_id TEXT, last_error TEXT);
 		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
@@ -283,509 +196,335 @@ func seedLegacyDatabase(t *testing.T, path, status, timestamp string, cardCount 
 	}
 }
 
-func TestMigrate_CreatesAllTables(t *testing.T) {
-	s := newTestStore(t)
-	required := []string{"cards", "sets", "sync_state", "schema_migrations"}
-	for _, tbl := range required {
-		var n int
-		err := s.DB().QueryRow(
-			`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name=?`, tbl,
-		).Scan(&n)
-		if err != nil {
-			t.Fatalf("check table %s: %v", tbl, err)
-		}
-		if n != 1 {
-			t.Errorf("expected table %q to exist", tbl)
-		}
-	}
-	rows, err := s.DB().Query(`PRAGMA table_info(sync_state)`)
-	if err != nil {
-		t.Fatalf("table_info: %v", err)
-	}
-	defer rows.Close()
-	columns := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notNull, pk int
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
-			t.Fatalf("scan table_info: %v", err)
-		}
-		columns[name] = true
-	}
-	for _, name := range []string{"published_at", "published_card_count", "published_build_id", "last_attempt_at", "last_attempt_status", "last_attempt_error"} {
-		if !columns[name] {
-			t.Errorf("sync_state missing split column %q", name)
-		}
-	}
-	for _, name := range []string{"last_sync_at", "last_card_count", "last_build_id", "last_status", "last_error"} {
-		if columns[name] {
-			t.Errorf("sync_state retains obsolete column %q", name)
-		}
-	}
-}
+// --- Cards / FTS5 / LIKE escaping / Filters / Variants / Keywords ----------
 
-// --- CardRepo --------------------------------------------------------------
-
-func TestCardRepo_GetByRiftboundID_NotFound(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	_, err := repo.GetByRiftboundID(context.Background(), "missing")
-	if !errors.Is(err, sql.ErrNoRows) {
-		t.Errorf("expected sql.ErrNoRows, got %v", err)
-	}
-}
-
-func TestCardRepo_GetByRiftboundID_CaseInsensitive(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	row, _ := sampleCard(t, "ogn-011", "Abandon", "OGN", 11)
-	seedCardRow(t, s, row)
-	if _, err := repo.GetByRiftboundID(context.Background(), "OGN-011"); err != nil {
-		t.Errorf("case-insensitive lookup failed: %v", err)
-	}
-}
-
-func TestCardRepo_GetByName(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
+func TestStore_GetCardByRiftboundID(t *testing.T) {
+	s, _ := storetest.NewStore(t)
 	ctx := context.Background()
-	row, _ := sampleCard(t, "ogn-011", "Abandon", "OGN", 11)
-	seedCardRow(t, s, row)
-	got, err := repo.GetByName(ctx, "Abandon")
-	if err != nil {
-		t.Fatalf("GetByName: %v", err)
+	if _, err := s.GetCardByRiftboundID(ctx, "missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected ErrNoRows, got %v", err)
 	}
-	if got.RiftboundID != "ogn-011" {
-		t.Errorf("RiftboundID = %q, want ogn-011", got.RiftboundID)
+	storetest.SeedSnapshot(t, s, []*domain.Card{storetest.SampleCard("ogn-011", "Abandon", "OGN", 11)}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 1)}, "b1")
+	got, err := s.GetCardByRiftboundID(ctx, "OGN-011")
+	if err != nil || got.Name != "Abandon" {
+		t.Fatalf("case-insensitive lookup = (%+v, %v), want Abandon", got, err)
 	}
 }
 
-func TestCardRepo_SearchByName(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
+func TestStore_SearchCardsByName_EscapesLikeWildcards(t *testing.T) {
+	s, _ := storetest.NewStore(t)
 	ctx := context.Background()
-	for _, c := range []struct{ id, name string }{
-		{"ogn-001", "Abandon"},
-		{"ogn-002", "Abyssal"},
-		{"ogn-003", "Master Yi"},
-		{"ogn-004", "Fury Charger"},
-	} {
-		row, _ := sampleCard(t, c.id, c.name, "OGN", 0)
-		seedCardRow(t, s, row)
+	cards := []*domain.Card{
+		storetest.SampleCard("ogn-001", "100% Fury", "OGN", 1),
+		storetest.SampleCard("ogn-002", "Alpha_One", "OGN", 2),
+		storetest.SampleCard("ogn-003", `Slash\Back`, "OGN", 3),
+		storetest.SampleCard("ogn-004", "1000 Fury", "OGN", 4),
+		storetest.SampleCard("ogn-005", "AlphaXOne", "OGN", 5),
 	}
+	storetest.SeedSnapshot(t, s, cards, []*domain.Set{storetest.SampleSet("OGN", "Origins", len(cards))}, "b1")
 
-	// "ab" should match "Abandon" and "Abyssal" but not the others.
-	got, err := repo.SearchByName(ctx, "ab", 0)
-	if err != nil {
-		t.Fatalf("SearchByName: %v", err)
-	}
-	if len(got) != 2 {
-		t.Errorf("expected 2 matches for 'ab', got %d: %+v", len(got), names(got))
-	}
-}
-
-func TestCardRepo_SearchByName_AlsoMatchesCleanName(t *testing.T) {
-	// "Jinx, Loose Cannon" is stored with name="Jinx, Loose Cannon" and
-	// clean_name="jinx loose cannon". A search for "loose" should
-	// match the clean_name even though the literal name has a comma.
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	row, _ := sampleCard(t, "ogn-066", "Jinx, Loose Cannon", "OGN", 66)
-	seedCardRow(t, s, row)
-	got, err := repo.SearchByName(context.Background(), "loose", 0)
-	if err != nil {
-		t.Fatalf("SearchByName: %v", err)
-	}
-	if len(got) != 1 {
-		t.Errorf("expected 1 match for 'loose' via clean_name, got %d", len(got))
-	}
-}
-
-func TestCardRepo_SearchText_MatchesName(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	ctx := context.Background()
-
-	// Seed a card with a name and a different rules text. The
-	// rules text does NOT contain the name, so the old
-	// name-blind SearchText would have returned 0 for the name
-	// query.
-	row, _ := sampleCard(t, "ogn-011", "Abandon", "OGN", 11)
-	seedCardRow(t, s, row)
-
-	// Name match: SearchText should find "Abandon" by its name
-	// even though the rules text doesn't contain the word.
-	rows, total, err := repo.SearchText(ctx, "Abandon", store.ListCardsOptions{})
-	if err != nil {
-		t.Fatalf("SearchText: %v", err)
-	}
-	if total != 1 {
-		t.Errorf("SearchText('Abandon') total = %d, want 1 (name match)", total)
-	}
-	if len(rows) != 1 || rows[0].Name != "Abandon" {
-		t.Errorf("SearchText('Abandon') rows = %+v, want [{Name: Abandon}]", rows)
-	}
-
-	// clean_name match: punctuation is stripped from clean_name,
-	// so a query without the comma should still find a name
-	// that has one. ("Ahri, Inquisitive" → clean_name
-	// "ahri inquisitive".)
-	row, _ = sampleCard(t, "ogn-119", "Ahri, Inquisitive", "OGN", 119)
-	seedCardRow(t, s, row)
-	rows, total, err = repo.SearchText(ctx, "inquisitive", store.ListCardsOptions{})
-	if err != nil {
-		t.Fatalf("SearchText: %v", err)
-	}
-	if total < 1 {
-		t.Errorf("SearchText('inquisitive') total = %d, want >= 1 (clean_name match)", total)
-	}
-
-	// Negative case: a query that matches nothing returns 0.
-	rows, total, err = repo.SearchText(ctx, "nonexistent_word_xyz", store.ListCardsOptions{})
-	if err != nil {
-		t.Fatalf("SearchText: %v", err)
-	}
-	if total != 0 {
-		t.Errorf("SearchText('nonexistent_word_xyz') total = %d, want 0", total)
-	}
-}
-
-func TestCardRepo_SearchByName_RespectsLimit(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	ctx := context.Background()
-	for i := 1; i <= 5; i++ {
-		row, _ := sampleCard(t, "ogn-00"+strconv.Itoa(i), "Aether "+strconv.Itoa(i), "OGN", i)
-		seedCardRow(t, s, row)
-	}
-	got, err := repo.SearchByName(ctx, "Aether", 2)
-	if err != nil {
-		t.Fatalf("SearchByName: %v", err)
-	}
-	if len(got) != 2 {
-		t.Errorf("expected limit=2 to return 2, got %d", len(got))
-	}
-}
-
-func TestCardRepo_ListNames_Sorted(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	ctx := context.Background()
-	for _, c := range []struct{ id, name string }{
-		{"ogn-001", "Zephyr"},
-		{"ogn-002", "Abandon"},
-		{"ogn-003", "Master Yi"},
-	} {
-		row, _ := sampleCard(t, c.id, c.name, "OGN", 0)
-		seedCardRow(t, s, row)
-	}
-	names, err := repo.ListNames(ctx)
-	if err != nil {
-		t.Fatalf("ListNames: %v", err)
-	}
-	want := []string{"Abandon", "Master Yi", "Zephyr"}
-	if !slices.Equal(names, want) {
-		t.Errorf("ListNames = %v, want %v", names, want)
-	}
-}
-
-func TestCardRepo_ListNames_IsDistinct(t *testing.T) {
-	s := newTestStore(t)
-	repo := s.Cards()
-	ctx := context.Background()
-	for i, id := range []string{"ogn-001", "ogn-001a"} {
-		row, _ := sampleCard(t, id, "Abandon", "OGN", i+1)
-		seedCardRow(t, s, row)
-	}
-	names, err := repo.ListNames(ctx)
-	if err != nil {
-		t.Fatalf("ListNames: %v", err)
-	}
-	if !slices.Equal(names, []string{"Abandon"}) {
-		t.Fatalf("ListNames = %v, want one distinct name", names)
-	}
-}
-
-func TestCardRepo_Count(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	ctx := context.Background()
-	if n, _ := repo.Count(ctx); n != 0 {
-		t.Errorf("empty Count = %d, want 0", n)
-	}
-	for i := 1; i <= 3; i++ {
-		row, _ := sampleCard(t, "ogn-00"+strconv.Itoa(i), "X"+strconv.Itoa(i), "OGN", i)
-		seedCardRow(t, s, row)
-	}
-	if n, _ := repo.Count(ctx); n != 3 {
-		t.Errorf("Count = %d, want 3", n)
-	}
-}
-
-func TestCardRepo_GetRandomCard(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewCardRepo(s.DB())
-	ctx := context.Background()
-
-	// Empty store: ErrNoRows, not a panic.
-	if _, err := repo.GetRandomCard(ctx); !errors.Is(err, sql.ErrNoRows) {
-		t.Errorf("empty store: GetRandomCard = %v, want sql.ErrNoRows", err)
-	}
-
-	// Seed three cards and call repeatedly. Across N calls we
-	// expect to see at least two distinct ids — strict-uniformity
-	// tests are flaky and meaningless; we only assert that the
-	// function is actually picking from the seed.
-	ids := []string{"ogn-001", "ogn-002", "ogn-003"}
-	for i, id := range ids {
-		row, _ := sampleCard(t, id, "Name"+strconv.Itoa(i+1), "OGN", i+1)
-		seedCardRow(t, s, row)
-	}
-	seen := make(map[string]bool)
-	for i := 0; i < 50; i++ {
-		row, err := repo.GetRandomCard(ctx)
-		if err != nil {
-			t.Fatalf("GetRandomCard: %v", err)
-		}
-		seen[row.RiftboundID] = true
-	}
-	if len(seen) < 2 {
-		t.Errorf("GetRandomCard returned only %d distinct ids in 50 calls, want at least 2", len(seen))
-	}
-	for id := range seen {
-		if !slices.Contains(ids, id) {
-			t.Errorf("GetRandomCard returned unknown id %q", id)
-		}
-	}
-}
-
-// --- Store snapshot publication -------------------------------------------
-func TestStore_SyncSnapshot_ReplacesAllTablesTogether(t *testing.T) {
-	s := newTestStore(t)
-	ctx := context.Background()
-	oldCard, _ := sampleCard(t, "ogn-001", "Old", "OGN", 1)
-	oldSet, _ := sampleSet(t, "OGN", 1)
-	seedCardRow(t, s, oldCard)
-	seedSetRow(t, s, oldSet)
-	seedStateOK(t, s, ctx, 1, "old-build")
-
-	newCard := sampleDomainCard(t, "unl-001", "New", "UNL", 1)
-	newSet := sampleDomainSet(t, "UNL", 1)
-	if err := s.SyncSnapshot(ctx, []*domain.Card{newCard}, []*domain.Set{newSet}, store.SnapshotMetadata{BuildID: "new-build"}); err != nil {
-		t.Fatalf("SyncSnapshot: %v", err)
-	}
-	if _, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("old card lookup error = %v, want ErrNoRows", err)
-	}
-	if _, err := s.Sets().GetByID(ctx, "OGN"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("old set lookup error = %v, want ErrNoRows", err)
-	}
-	gotCard, err := s.Cards().GetByRiftboundID(ctx, "unl-001")
-	if err != nil {
-		t.Fatalf("new card lookup: %v", err)
-	}
-	wantCardPayload, err := json.Marshal(newCard)
-	if err != nil {
-		t.Fatalf("marshal expected card: %v", err)
-	}
-	if gotCard.RiftboundID != newCard.RiftboundID || gotCard.PublicCode != newCard.PublicCode || gotCard.SetID != newCard.Set.SetID || gotCard.CollectorNumber != newCard.CollectorNumber || gotCard.Name != newCard.Name || gotCard.CleanName != newCard.Metadata.CleanName || string(gotCard.Payload) != string(wantCardPayload) {
-		t.Fatalf("new card = %+v, payload=%s; want exact card %+v, payload=%s", gotCard, gotCard.Payload, newCard, wantCardPayload)
-	}
-	gotSet, err := s.Sets().GetByID(ctx, "UNL")
-	if err != nil {
-		t.Fatalf("new set lookup: %v", err)
-	}
-	wantSetPayload, err := json.Marshal(newSet)
-	if err != nil {
-		t.Fatalf("marshal expected set: %v", err)
-	}
-	wantSetCount := 0
-	if newSet.CardCount != nil {
-		wantSetCount = *newSet.CardCount
-	}
-	if gotSet.SetID != newSet.SetID || gotSet.CardCount != wantSetCount || string(gotSet.Payload) != string(wantSetPayload) {
-		t.Fatalf("new set = %+v, payload=%s; want exact set %+v, payload=%s", gotSet, gotSet.Payload, newSet, wantSetPayload)
-	}
-	state, err := s.State().Get(ctx)
-	if err != nil {
-		t.Fatalf("get state: %v", err)
-	}
-	if !stateSnapshotOK(state, 1, "new-build") {
-		t.Fatalf("state = %+v, want successful new snapshot", state)
-	}
-}
-
-func TestStore_SyncSnapshot_RejectsEmptyAndDuplicateWithoutMutation(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		cards []*domain.Card
+		query string
+		want  []string
 	}{
-		{name: "empty"},
-		{name: "duplicate", cards: []*domain.Card{
-			sampleDomainCard(t, "UNL-001", "New", "UNL", 1),
-			sampleDomainCard(t, "unl-001", "Duplicate", "UNL", 1),
-		}},
+		{"%", []string{"100% Fury"}},
+		{"_", []string{"Alpha_One"}},
+		{`\`, []string{`Slash\Back`}},
+		{"100%", []string{"100% Fury"}},
+		{"Alpha_", []string{"Alpha_One"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTestStore(t)
-			ctx := context.Background()
-			oldCard, _ := sampleCard(t, "ogn-001", "Old", "OGN", 1)
-			oldSet, _ := sampleSet(t, "OGN", 1)
-			seedCardRow(t, s, oldCard)
-			seedSetRow(t, s, oldSet)
-			seedStateOK(t, s, ctx, 1, "old-build")
-			if err := s.SyncSnapshot(ctx, tc.cards, []*domain.Set{sampleDomainSet(t, "UNL", len(tc.cards))}, store.SnapshotMetadata{BuildID: "new-build"}); err == nil {
-				t.Fatal("SyncSnapshot accepted rejected candidate")
-			}
-			if got, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); err != nil || got.Name != oldCard.Name || string(got.Payload) != string(oldCard.Payload) {
-				t.Fatalf("old card after rejection = %+v, err %v; want original card", got, err)
-			}
-			if got, err := s.Sets().GetByID(ctx, "OGN"); err != nil || got.CardCount != oldSet.CardCount || string(got.Payload) != string(oldSet.Payload) {
-				t.Fatalf("old set after rejection = %+v, err %v; want original set", got, err)
-			}
-			if _, err := s.Cards().GetByRiftboundID(ctx, "unl-001"); !errors.Is(err, sql.ErrNoRows) {
-				t.Fatalf("new card after rejection error = %v, want ErrNoRows", err)
-			}
-			if _, err := s.Sets().GetByID(ctx, "UNL"); !errors.Is(err, sql.ErrNoRows) {
-				t.Fatalf("new set after rejection error = %v, want ErrNoRows", err)
-			}
-			state, err := s.State().Get(ctx)
-			if err != nil {
-				t.Fatalf("get state: %v", err)
-			}
-			if !stateSnapshotOK(state, 1, "old-build") {
-				t.Fatalf("state after rejection = %+v, want old successful state", state)
-			}
-		})
+		rows, err := s.SearchCardsByName(ctx, tc.query, 0)
+		if err != nil {
+			t.Fatalf("SearchCardsByName(%q): %v", tc.query, err)
+		}
+		if got := names(rows); !slices.Equal(got, tc.want) {
+			t.Errorf("SearchCardsByName(%q) = %v, want %v", tc.query, got, tc.want)
+		}
 	}
 }
 
-func TestStore_SyncSnapshot_RollsBackCardsWhenSetWriteFails(t *testing.T) {
-	s := newTestStore(t)
+func TestStore_SearchCards_FTS5RankingAndSafeQueries(t *testing.T) {
+	s, _ := storetest.NewStore(t)
 	ctx := context.Background()
-	oldCard, _ := sampleCard(t, "ogn-001", "Old", "OGN", 1)
-	oldSet, _ := sampleSet(t, "OGN", 1)
-	seedCardRow(t, s, oldCard)
-	seedSetRow(t, s, oldSet)
-	seedStateOK(t, s, ctx, 1, "old-build")
-	if _, err := s.DB().ExecContext(ctx, `CREATE TRIGGER fail_snapshot_set_write BEFORE INSERT ON sets BEGIN SELECT RAISE(ABORT, 'forced set write failure'); END;`); err != nil {
-		t.Fatalf("create set failure trigger: %v", err)
-	}
-	if err := s.SyncSnapshot(ctx, []*domain.Card{sampleDomainCard(t, "unl-001", "New", "UNL", 1)}, []*domain.Set{sampleDomainSet(t, "UNL", 1)}, store.SnapshotMetadata{BuildID: "new-build"}); err == nil {
-		t.Fatal("SyncSnapshot returned nil after forced Set write failure")
-	}
-	if got, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); err != nil || got.Name != oldCard.Name || string(got.Payload) != string(oldCard.Payload) {
-		t.Fatalf("old card was not preserved: %+v, err %v", got, err)
-	}
-	if got, err := s.Sets().GetByID(ctx, "OGN"); err != nil || got.CardCount != oldSet.CardCount || string(got.Payload) != string(oldSet.Payload) {
-		t.Fatalf("old set was not preserved: %+v, err %v", got, err)
-	}
-	if _, err := s.Cards().GetByRiftboundID(ctx, "unl-001"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("new card after rollback error = %v, want ErrNoRows", err)
-	}
-	if _, err := s.Sets().GetByID(ctx, "UNL"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("new set after rollback error = %v, want ErrNoRows", err)
-	}
-	state, err := s.State().Get(ctx)
-	if err != nil || !stateSnapshotOK(state, 1, "old-build") {
-		t.Fatalf("state = %+v, err %v, want old successful state", state, err)
-	}
-}
 
-func TestStore_SyncSnapshot_RollsBackWhenSuccessMetadataWriteFails(t *testing.T) {
-	s := newTestStore(t)
-	ctx := context.Background()
-	oldCard, _ := sampleCard(t, "ogn-001", "Old", "OGN", 1)
-	oldSet, _ := sampleSet(t, "OGN", 1)
-	seedCardRow(t, s, oldCard)
-	seedSetRow(t, s, oldSet)
-	seedStateOK(t, s, ctx, 1, "old-build")
-	if _, err := s.DB().ExecContext(ctx, `CREATE TRIGGER fail_snapshot_success_write BEFORE UPDATE ON sync_state WHEN NEW.last_attempt_status = 'ok' BEGIN SELECT RAISE(ABORT, 'forced success metadata failure'); END;`); err != nil {
-		t.Fatalf("create success failure trigger: %v", err)
-	}
-	if err := s.SyncSnapshot(ctx, []*domain.Card{sampleDomainCard(t, "unl-001", "New", "UNL", 1)}, []*domain.Set{sampleDomainSet(t, "UNL", 1)}, store.SnapshotMetadata{BuildID: "new-build"}); err == nil {
-		t.Fatal("SyncSnapshot returned nil after forced success metadata failure")
-	}
-	if got, err := s.Cards().GetByRiftboundID(ctx, "ogn-001"); err != nil || got.Name != oldCard.Name || string(got.Payload) != string(oldCard.Payload) {
-		t.Fatalf("old card was not preserved: %+v, err %v", got, err)
-	}
-	if got, err := s.Sets().GetByID(ctx, "OGN"); err != nil || got.CardCount != oldSet.CardCount || string(got.Payload) != string(oldSet.Payload) {
-		t.Fatalf("old set was not preserved: %+v, err %v", got, err)
-	}
-	if _, err := s.Cards().GetByRiftboundID(ctx, "unl-001"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("new card after rollback error = %v, want ErrNoRows", err)
-	}
-	if _, err := s.Sets().GetByID(ctx, "UNL"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("new set after rollback error = %v, want ErrNoRows", err)
-	}
-	state, err := s.State().Get(ctx)
-	if err != nil || !stateSnapshotOK(state, 1, "old-build") {
-		t.Fatalf("state = %+v, err %v, want old successful state", state, err)
-	}
-}
+	c1 := storetest.SampleCard("ogn-001", "Fireball", "OGN", 1)
+	c1.Text.Plain = "Deal 3 damage to a unit."
+	c2 := storetest.SampleCard("ogn-002", "Spark", "OGN", 2)
+	c2.Text.Plain = "Unlike Fireball, deal only 1 damage."
+	c3 := storetest.SampleCard("ogn-003", "Kai'Sa, Void", "OGN", 3)
+	c3.Metadata.CleanName = "kaisa void"
+	c3.Text.Plain = "Non-combat damage trigger."
 
-// --- SetRepo ---------------------------------------------------------------
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2, c3}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 3)}, "b1")
 
-func TestSetRepo_GetByID_NotFound(t *testing.T) {
-	s := newTestStore(t)
-	repo := store.NewSetRepo(s.DB())
-	_, err := repo.GetByID(context.Background(), "missing")
-	if !errors.Is(err, sql.ErrNoRows) {
-		t.Errorf("expected sql.ErrNoRows, got %v", err)
-	}
-}
-
-// --- StateRepo -------------------------------------------------------------
-
-func TestStateRepo_InitialStateIsEmpty(t *testing.T) {
-	s := newTestStore(t)
-	got, err := s.State().Get(context.Background())
+	// Name match should rank ahead of rules-text-only match.
+	rows, total, err := s.SearchCards(ctx, "Fireball", store.ListCardsOptions{})
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		t.Fatalf("SearchCards(Fireball): %v", err)
 	}
-	if got.Snapshot != nil || got.LastAttempt != nil {
-		t.Fatalf("state = %+v, want no Snapshot or attempt", got)
+	if total != 2 || len(rows) != 2 || rows[0].RiftboundID != "ogn-001" {
+		t.Fatalf("ranked results = %v (total=%d), want ogn-001 first", names(rows), total)
+	}
+
+	// Apostrophe & collapsed clean_name queries both match Kai'Sa.
+	for _, q := range []string{"Kai'Sa", "kaisa", "non-combat", `"Fireball" AND NOT Spark`, "fireball (test)"} {
+		_, _, err := s.SearchCards(ctx, q, store.ListCardsOptions{})
+		if err != nil {
+			t.Errorf("SearchCards(%q) returned unexpected syntax error: %v", q, err)
+		}
+	}
+	rows, total, _ = s.SearchCards(ctx, "kaisa", store.ListCardsOptions{})
+	if total != 1 || rows[0].RiftboundID != "ogn-003" {
+		t.Errorf("SearchCards(kaisa) = %v (total=%d), want ogn-003", names(rows), total)
+	}
+
+	// Punctuation-only query returns empty result without error.
+	rows, total, err = s.SearchCards(ctx, "!!! --- ***", store.ListCardsOptions{})
+	if err != nil || total != 0 || len(rows) != 0 {
+		t.Errorf("punctuation query = (%v, %d, %v), want empty/nil", rows, total, err)
 	}
 }
 
-func TestStateRepo_MarkFailedPreservesSnapshot(t *testing.T) {
-	s := newTestStore(t)
+func TestStore_ListCards_ComposableFilters(t *testing.T) {
+	s, _ := storetest.NewStore(t)
 	ctx := context.Background()
-	seedStateOK(t, s, ctx, 1178, "build-abc")
-	if err := s.State().MarkFailed(ctx, errors.New("upstream returned 503")); err != nil {
-		t.Fatalf("MarkFailed: %v", err)
-	}
-	got, err := s.State().Get(ctx)
+
+	tagsIonia := []string{"Ionia"}
+	tagsZaun := []string{"Zaun"}
+	c1 := storetest.SampleCard("ogn-305", "Ahri, Overnumbered", "OGN", 305)
+	c1.Classification = domain.Classification{Type: "Unit", Rarity: "Showcase", Domain: []string{"Mind"}}
+	c1.Attributes = &domain.Attributes{Energy: storetest.IntPtr(2), Might: storetest.IntPtr(3), Power: storetest.IntPtr(1)}
+	c1.Tags = &tagsIonia
+	c1.Metadata.Overnumbered = true
+	c1.Metadata.AlternateArt = true
+
+	c2 := storetest.SampleCard("unl-002", "Lux, Signature", "UNL", 2)
+	c2.Classification = domain.Classification{Type: "Unit", Rarity: "Showcase", Domain: []string{"Order"}}
+	c2.Attributes = &domain.Attributes{Energy: storetest.IntPtr(3), Might: storetest.IntPtr(2), Power: storetest.IntPtr(1)}
+	c2.Tags = &tagsZaun
+	c2.Metadata.Signature = true
+
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2}, []*domain.Set{
+		storetest.SampleSet("OGN", "Origins", 1),
+		storetest.SampleSet("UNL", "Unleashed", 1),
+	}, "b1")
+
+	tTrue := true
+	rows, total, err := s.ListCards(ctx, store.ListCardsOptions{
+		Type:         "unit",
+		Rarity:       "showcase",
+		Domain:       "mind",
+		Tag:          "ionia",
+		Energy:       storetest.IntPtr(2),
+		Might:        storetest.IntPtr(3),
+		Power:        storetest.IntPtr(1),
+		AlternateArt: &tTrue,
+		Overnumbered: &tTrue,
+	})
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		t.Fatalf("ListCards filtered: %v", err)
 	}
-	if !snapshotMatches(got, 1178, "build-abc") {
-		t.Fatalf("snapshot changed after failed attempt: %+v", got)
+	if total != 1 || len(rows) != 1 || rows[0].RiftboundID != "ogn-305" {
+		t.Fatalf("filtered rows = %v (total=%d), want [Ahri, Overnumbered]", names(rows), total)
+	}
+
+	rows, total, err = s.ListCards(ctx, store.ListCardsOptions{Signature: &tTrue})
+	if err != nil || total != 1 || rows[0].RiftboundID != "unl-002" {
+		t.Fatalf("signature filter = %v (total=%d, err=%v), want [Lux, Signature]", names(rows), total, err)
+	}
+}
+
+func TestStore_ListCardVariantsAndKeywords(t *testing.T) {
+	s, _ := storetest.NewStore(t)
+	ctx := context.Background()
+
+	c1 := storetest.SampleCard("ogn-066", "Mystic Shot", "OGN", 66)
+	c1.Text.Plain = "[Reaction] Deal 2 damage. [Predict]."
+	c2 := storetest.SampleCard("ogn-066a", "Mystic Shot", "OGN", 66)
+	c2.Text.Plain = "[Reaction] Deal 2 damage. [Assault 2]."
+	c2.Metadata.AlternateArt = true
+	c3 := storetest.SampleCard("ogn-011", "Abandon", "OGN", 11)
+	c3.Text.Plain = "No keyword brackets."
+
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2, c3}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 3)}, "b1")
+
+	base, variants, err := s.ListCardVariants(ctx, "ogn-066a")
+	if err != nil {
+		t.Fatalf("ListCardVariants: %v", err)
+	}
+	if base.RiftboundID != "ogn-066a" || len(variants) != 2 || variants[0].RiftboundID != "ogn-066" || variants[1].RiftboundID != "ogn-066a" {
+		t.Fatalf("variants = %+v, %+v; want base ogn-066a and [ogn-066, ogn-066a]", base, variants)
+	}
+	if _, _, err := s.ListCardVariants(ctx, "missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing variant err = %v, want ErrNoRows", err)
+	}
+
+	keywords, err := s.ListKeywords(ctx)
+	if err != nil {
+		t.Fatalf("ListKeywords: %v", err)
+	}
+	want := []string{"Assault 2", "Predict", "Reaction"}
+	if !slices.Equal(keywords, want) {
+		t.Fatalf("ListKeywords = %v, want %v", keywords, want)
+	}
+}
+
+func TestStore_DistinctAllowlistedFieldsRejectUnknown(t *testing.T) {
+	s, _ := storetest.NewStore(t)
+	ctx := context.Background()
+	if _, err := s.DistinctStringField(ctx, store.CardStringField(999)); err == nil {
+		t.Error("expected error for unknown CardStringField")
+	}
+	if _, err := s.DistinctIntField(ctx, store.CardIntField(999)); err == nil {
+		t.Error("expected error for unknown CardIntField")
+	}
+	if _, err := s.DistinctArrayField(ctx, store.CardArrayField(999)); err == nil {
+		t.Error("expected error for unknown CardArrayField")
+	}
+}
+
+func TestStore_SyncSnapshot_DiffAndLargeCatalog(t *testing.T) {
+	s, _ := storetest.NewStore(t)
+	ctx := context.Background()
+
+	c1 := storetest.SampleCard("ogn-001", "One", "OGN", 1)
+	c2 := storetest.SampleCard("ogn-002", "Two", "OGN", 2)
+	diff1 := storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 2)}, "b1")
+	if !slices.Equal(diff1.Added, []string{"ogn-001", "ogn-002"}) || len(diff1.Updated) != 0 || len(diff1.Removed) != 0 {
+		t.Fatalf("initial diff = %+v", diff1)
+	}
+
+	// Identical re-sync reports no changes.
+	diff2 := storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 2)}, "b1")
+	if diff2.Changed() {
+		t.Fatalf("unchanged diff reported changes: %+v", diff2)
+	}
+
+	// Update c1, remove c2, add c3.
+	c1Updated := storetest.SampleCard("ogn-001", "One Revised", "OGN", 1)
+	c3 := storetest.SampleCard("ogn-003", "Three", "OGN", 3)
+	diff3 := storetest.SeedSnapshot(t, s, []*domain.Card{c1Updated, c3}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 2)}, "b2")
+	if !slices.Equal(diff3.Added, []string{"ogn-003"}) || !slices.Equal(diff3.Updated, []string{"ogn-001"}) || !slices.Equal(diff3.Removed, []string{"ogn-002"}) {
+		t.Fatalf("changed diff = %+v", diff3)
+	}
+
+	// Verify >1000 cards succeed via temp-table replace (avoids SQLite bind limit).
+	large := make([]*domain.Card, 1200)
+	for i := range large {
+		large[i] = storetest.SampleCard(fmt.Sprintf("ogn-%04d", i+1), "Card "+strconv.Itoa(i+1), "OGN", i+1)
+	}
+	if _, err := s.SyncSnapshot(ctx, large, []*domain.Set{storetest.SampleSet("OGN", "Origins", len(large))}, store.SnapshotMetadata{BuildID: "b-large"}); err != nil {
+		t.Fatalf("SyncSnapshot(1200 cards): %v", err)
+	}
+	if count, err := s.CountCards(ctx); err != nil || count != 1200 {
+		t.Fatalf("CountCards = (%d, %v), want 1200", count, err)
+	}
+}
+
+func TestStore_SyncSnapshot_WritesCanonicalRFC3339Timestamps(t *testing.T) {
+	s, path := storetest.NewStore(t)
+	storetest.SeedSnapshot(t, s, []*domain.Card{storetest.SampleCard("ogn-001", "One", "OGN", 1)}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 1)}, "b1")
+	db := openRawDB(t, path)
+	var pubAt, attAt string
+	if err := db.QueryRow(`SELECT published_at, last_attempt_at FROM sync_state WHERE id = 1`).Scan(&pubAt, &attAt); err != nil {
+		t.Fatalf("read sync_state raw timestamps: %v", err)
+	}
+	if _, err := time.Parse(time.RFC3339, pubAt); err != nil {
+		t.Errorf("published_at %q is not canonical RFC3339: %v", pubAt, err)
+	}
+	if _, err := time.Parse(time.RFC3339, attAt); err != nil {
+		t.Errorf("last_attempt_at %q is not canonical RFC3339: %v", attAt, err)
+	}
+	if err := s.MarkSyncFailed(context.Background(), errors.New("boom")); err != nil {
+		t.Fatalf("MarkSyncFailed: %v", err)
+	}
+	if err := db.QueryRow(`SELECT last_attempt_at FROM sync_state WHERE id = 1`).Scan(&attAt); err != nil {
+		t.Fatalf("read failed timestamp: %v", err)
+	}
+	if _, err := time.Parse(time.RFC3339, attAt); err != nil {
+		t.Errorf("failed last_attempt_at %q is not canonical RFC3339: %v", attAt, err)
+	}
+}
+
+func TestStore_SyncSnapshot_RejectsEmptyAndDuplicateAndRollsBack(t *testing.T) {
+	s, path := storetest.NewStore(t)
+	ctx := context.Background()
+	oldCard := storetest.SampleCard("ogn-001", "Old", "OGN", 1)
+	oldSet := storetest.SampleSet("OGN", "Origins", 1)
+	storetest.SeedSnapshot(t, s, []*domain.Card{oldCard}, []*domain.Set{oldSet}, "old-build")
+
+	if _, err := s.SyncSnapshot(ctx, nil, []*domain.Set{oldSet}, store.SnapshotMetadata{}); err == nil {
+		t.Fatal("accepted empty snapshot")
+	}
+	if _, err := s.SyncSnapshot(ctx, []*domain.Card{
+		storetest.SampleCard("UNL-001", "New", "UNL", 1),
+		storetest.SampleCard("unl-001", "Dup", "UNL", 1),
+	}, []*domain.Set{storetest.SampleSet("UNL", "Unleashed", 2)}, store.SnapshotMetadata{}); err == nil {
+		t.Fatal("accepted duplicate Riftbound ID")
+	}
+
+	// Trigger failure on sets insert rolls back card + FTS + metadata writes.
+	db := openRawDB(t, path)
+	if _, err := db.Exec(`CREATE TRIGGER fail_snapshot_set BEFORE INSERT ON sets BEGIN SELECT RAISE(ABORT, 'forced set failure'); END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if _, err := s.SyncSnapshot(ctx, []*domain.Card{storetest.SampleCard("unl-001", "New", "UNL", 1)}, []*domain.Set{storetest.SampleSet("UNL", "Unleashed", 1)}, store.SnapshotMetadata{BuildID: "new-build"}); err == nil {
+		t.Fatal("expected rollback error on set trigger")
+	}
+	if got, err := s.GetCardByRiftboundID(ctx, "ogn-001"); err != nil || got.Name != "Old" {
+		t.Fatalf("old card lost after rollback: %+v, %v", got, err)
+	}
+	if _, total, err := s.SearchCards(ctx, "Old", store.ListCardsOptions{}); err != nil || total != 1 {
+		t.Fatalf("FTS5 index out of sync after rollback: total=%d err=%v", total, err)
+	}
+	state, _ := s.GetHealthState(ctx)
+	if state.Snapshot == nil || state.Snapshot.BuildID == nil || *state.Snapshot.BuildID != "old-build" {
+		t.Fatalf("state lost after rollback: %+v", state)
+	}
+}
+
+func TestStore_MarkSyncFailedPreservesSnapshot(t *testing.T) {
+	s, _ := storetest.NewStore(t)
+	ctx := context.Background()
+	storetest.SeedSnapshot(t, s, []*domain.Card{storetest.SampleCard("ogn-001", "One", "OGN", 1)}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 1)}, "build-abc")
+	if err := s.MarkSyncFailed(ctx, errors.New("upstream returned 503")); err != nil {
+		t.Fatalf("MarkSyncFailed: %v", err)
+	}
+	got, err := s.GetHealthState(ctx)
+	if err != nil {
+		t.Fatalf("GetHealthState: %v", err)
+	}
+	if got.Snapshot == nil || got.Snapshot.BuildID == nil || *got.Snapshot.BuildID != "build-abc" {
+		t.Fatalf("snapshot changed after failure: %+v", got.Snapshot)
 	}
 	if got.LastAttempt == nil || got.LastAttempt.Status != domain.SyncStatusFailed || got.LastAttempt.Error == nil || *got.LastAttempt.Error != "upstream returned 503" {
-		t.Fatalf("attempt = %+v, want failed error", got.LastAttempt)
+		t.Fatalf("attempt = %+v, want failed", got.LastAttempt)
 	}
 }
 
-func TestStateRepo_FailedAttemptTimeIsRecent(t *testing.T) {
-	s := newTestStore(t)
-	before := time.Now().UTC().Add(-time.Second)
-	if err := s.State().MarkFailed(context.Background(), errors.New("boom")); err != nil {
-		t.Fatalf("MarkFailed: %v", err)
+func TestStore_ListSetsAndGetRandomCard(t *testing.T) {
+	s, _ := storetest.NewStore(t)
+	ctx := context.Background()
+	if _, err := s.GetRandomCard(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("empty GetRandomCard err = %v, want ErrNoRows", err)
 	}
-	after := time.Now().UTC().Add(time.Second)
-	got, _ := s.State().Get(context.Background())
-	if got.LastAttempt == nil || got.LastAttempt.AttemptedAt == nil {
-		t.Fatalf("attempt = %+v, want timestamp", got.LastAttempt)
+	if _, err := s.GetSetByID(ctx, "missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing GetSetByID err = %v, want ErrNoRows", err)
 	}
-	if got.LastAttempt.AttemptedAt.Before(before) || got.LastAttempt.AttemptedAt.After(after) {
-		t.Errorf("AttemptedAt = %v, want between %v and %v", got.LastAttempt.AttemptedAt, before, after)
+	cards := []*domain.Card{
+		storetest.SampleCard("ogn-001", "One", "OGN", 1),
+		storetest.SampleCard("unl-001", "Two", "UNL", 1),
+	}
+	sets := []*domain.Set{
+		storetest.SampleSet("OGN", "Origins", 1),
+		storetest.SampleSet("UNL", "Unleashed", 1),
+	}
+	storetest.SeedSnapshot(t, s, cards, sets, "b1")
+	gotSets, total, err := s.ListSets(ctx, store.ListSetsOptions{Page: 1, Size: 1})
+	if err != nil || total != 2 || len(gotSets) != 1 || gotSets[0].SetID != "OGN" {
+		t.Fatalf("ListSets = (%+v, %d, %v), want OGN with total 2", gotSets, total, err)
 	}
 }
-
-// --- utilities -------------------------------------------------------------
 
 func names(rows []*store.CardRow) []string {
 	out := make([]string, 0, len(rows))

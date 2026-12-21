@@ -4,75 +4,86 @@ import (
 	"net/http"
 
 	"github.com/xalevagre7/riftapi/internal/domain"
+	"github.com/xalevagre7/riftapi/internal/store"
 )
 
-// registerIndexRoutes mounts the /index/* handlers. Phase 4 ships
-// /index/card-names (the one the bot uses for /random); Phase 5
-// adds the other index endpoints. /index/keywords is
-// intentionally omitted — it would require text parsing of card
-// text to extract [Keyword] tokens, which is out of scope.
+// registerIndexRoutes mounts the /index/* handlers.
 func (s *Server) registerIndexRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /index/card-names", s.indexCardNames)
+	mux.HandleFunc("GET /index/keywords", s.indexKeywords)
 
 	mux.HandleFunc("GET /index/types", func(w http.ResponseWriter, r *http.Request) {
-		s.indexStringField(w, r, "classification.type", "types")
+		s.indexStringField(w, r, store.CardFieldType, "types")
 	})
 	mux.HandleFunc("GET /index/supertypes", func(w http.ResponseWriter, r *http.Request) {
-		s.indexStringField(w, r, "classification.supertype", "supertypes")
+		s.indexStringField(w, r, store.CardFieldSupertype, "supertypes")
 	})
 	mux.HandleFunc("GET /index/domains", func(w http.ResponseWriter, r *http.Request) {
-		s.indexArrayField(w, r, "classification.domain", "domains")
+		s.indexArrayField(w, r, store.CardFieldDomains, "domains")
 	})
 	mux.HandleFunc("GET /index/rarities", func(w http.ResponseWriter, r *http.Request) {
-		s.indexStringField(w, r, "classification.rarity", "rarities")
+		s.indexStringField(w, r, store.CardFieldRarity, "rarities")
 	})
 	mux.HandleFunc("GET /index/artists", func(w http.ResponseWriter, r *http.Request) {
-		s.indexStringField(w, r, "media.artist", "artists")
+		s.indexStringField(w, r, store.CardFieldArtist, "artists")
 	})
 	mux.HandleFunc("GET /index/energy", func(w http.ResponseWriter, r *http.Request) {
-		s.indexIntField(w, r, "attributes.energy", "energy")
+		s.indexIntField(w, r, store.CardFieldEnergy, "energy")
 	})
 	mux.HandleFunc("GET /index/might", func(w http.ResponseWriter, r *http.Request) {
-		s.indexIntField(w, r, "attributes.might", "might")
+		s.indexIntField(w, r, store.CardFieldMight, "might")
 	})
 	mux.HandleFunc("GET /index/power", func(w http.ResponseWriter, r *http.Request) {
-		s.indexIntField(w, r, "attributes.power", "power")
+		s.indexIntField(w, r, store.CardFieldPower, "power")
 	})
 	mux.HandleFunc("GET /index/tags", func(w http.ResponseWriter, r *http.Request) {
-		s.indexArrayField(w, r, "tags", "tags")
+		s.indexArrayField(w, r, store.CardFieldTags, "tags")
 	})
 }
 
-// indexCardNames handles GET /index/card-names. Returns the
-// index response shape: {total, type, values}. The values are
-// sorted alphabetically and are strings.
 func (s *Server) indexCardNames(w http.ResponseWriter, r *http.Request) {
-	names, err := s.store.Cards().ListNames(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if s.checkSnapshotCache(w, r) {
 		return
 	}
-	s.writeIndexStrings(w, "card-names", names)
-}
-
-// indexStringField returns the distinct values of a JSON string
-// field across all cards, sorted. Used by /index/{types,
-// supertypes, rarities, artists}.
-func (s *Server) indexStringField(w http.ResponseWriter, r *http.Request, path, typeName string) {
-	values, err := s.store.Cards().DistinctStringField(r.Context(), path)
+	names, err := s.store.ListCardNames(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.internalError(w, r, "index card-names failed", err)
 		return
 	}
-	s.writeIndexStrings(w, typeName, values)
+	writeIndexStrings(w, "card-names", names)
 }
 
-// indexIntField returns the distinct integer values of a JSON
-// field across all cards, sorted. Used by /index/{energy, might, power}.
-func (s *Server) indexIntField(w http.ResponseWriter, r *http.Request, path, typeName string) {
-	values, err := s.store.Cards().DistinctIntField(r.Context(), path)
+func (s *Server) indexKeywords(w http.ResponseWriter, r *http.Request) {
+	if s.checkSnapshotCache(w, r) {
+		return
+	}
+	keywords, err := s.store.ListKeywords(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.internalError(w, r, "index keywords failed", err)
+		return
+	}
+	writeIndexStrings(w, "keywords", keywords)
+}
+
+func (s *Server) indexStringField(w http.ResponseWriter, r *http.Request, field store.CardStringField, typeName string) {
+	if s.checkSnapshotCache(w, r) {
+		return
+	}
+	values, err := s.store.DistinctStringField(r.Context(), field)
+	if err != nil {
+		s.internalError(w, r, "index string field failed", err)
+		return
+	}
+	writeIndexStrings(w, typeName, values)
+}
+
+func (s *Server) indexIntField(w http.ResponseWriter, r *http.Request, field store.CardIntField, typeName string) {
+	if s.checkSnapshotCache(w, r) {
+		return
+	}
+	values, err := s.store.DistinctIntField(r.Context(), field)
+	if err != nil {
+		s.internalError(w, r, "index int field failed", err)
 		return
 	}
 	ixValues := make([]domain.IndexValue, 0, len(values))
@@ -86,21 +97,19 @@ func (s *Server) indexIntField(w http.ResponseWriter, r *http.Request, path, typ
 	})
 }
 
-// indexArrayField returns the distinct values of a JSON array
-// field, unnested. Used by /index/{domains, tags}.
-func (s *Server) indexArrayField(w http.ResponseWriter, r *http.Request, path, typeName string) {
-	values, err := s.store.Cards().DistinctArrayValues(r.Context(), path)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+func (s *Server) indexArrayField(w http.ResponseWriter, r *http.Request, field store.CardArrayField, typeName string) {
+	if s.checkSnapshotCache(w, r) {
 		return
 	}
-	s.writeIndexStrings(w, typeName, values)
+	values, err := s.store.DistinctArrayField(r.Context(), field)
+	if err != nil {
+		s.internalError(w, r, "index array field failed", err)
+		return
+	}
+	writeIndexStrings(w, typeName, values)
 }
 
-// writeIndexStrings writes an Index response whose values are all
-// strings, in the supplied (already-sorted) order. The caller is
-// responsible for sorting; the store's Distinct* methods do this.
-func (s *Server) writeIndexStrings(w http.ResponseWriter, typeName string, values []string) {
+func writeIndexStrings(w http.ResponseWriter, typeName string, values []string) {
 	ixValues := make([]domain.IndexValue, 0, len(values))
 	for _, v := range values {
 		ixValues = append(ixValues, domain.StringIndexValue(v))
