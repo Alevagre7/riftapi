@@ -63,8 +63,8 @@ func sampleIDs(label string, ids []string, limit int) string {
 }
 
 const cardUpsertSQL = `
-	INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload)
-	VALUES (?, ?, ?, ?, ?, ?, ?)
+	INSERT INTO cards (riftbound_id, public_code, set_id, collector_number, name, clean_name, payload, first_seen_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(riftbound_id) DO UPDATE SET
 		public_code      = excluded.public_code,
 		set_id           = excluded.set_id,
@@ -72,7 +72,14 @@ const cardUpsertSQL = `
 		name             = excluded.name,
 		clean_name       = excluded.clean_name,
 		payload          = excluded.payload,
-		updated_at       = CURRENT_TIMESTAMP
+		first_seen_at    = CASE
+			WHEN ? = 1 THEN COALESCE(cards.first_seen_at, excluded.first_seen_at)
+			ELSE cards.first_seen_at
+		END,
+		updated_at       = CASE
+			WHEN ? = 1 THEN excluded.updated_at
+			ELSE cards.updated_at
+		END
 `
 
 const setUpsertSQL = `
@@ -83,8 +90,13 @@ const setUpsertSQL = `
 		payload    = excluded.payload
 `
 
-func execCardUpsert(ctx context.Context, execer sqlExecer, row CardRow) (sql.Result, error) {
-	return execer.ExecContext(ctx, cardUpsertSQL, cardArgs(row)...)
+func execCardUpsert(ctx context.Context, execer sqlExecer, row CardRow, nowUTC string, modified bool) (sql.Result, error) {
+	changedFlag := 0
+	if modified {
+		changedFlag = 1
+	}
+	args := append(cardArgs(row), nowUTC, nowUTC, changedFlag, changedFlag)
+	return execer.ExecContext(ctx, cardUpsertSQL, args...)
 }
 
 func execSetUpsert(ctx context.Context, execer sqlExecer, row SetRow) (sql.Result, error) {
@@ -136,7 +148,7 @@ func computeCardDiff(ctx context.Context, tx *sql.Tx, rows []CardRow) (SnapshotD
 // replaceCards writes the deduplicated card rows and removes rows from older
 // snapshots using a temp table so large catalogs never hit SQLite's bind
 // parameter limit. Must be called inside a transaction.
-func replaceCards(ctx context.Context, execer sqlExecer, rows []CardRow) error {
+func replaceCards(ctx context.Context, execer sqlExecer, rows []CardRow, updatedIDs map[string]struct{}, nowUTC string) error {
 	if _, err := execer.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS _snapshot_card_ids (riftbound_id TEXT PRIMARY KEY)`); err != nil {
 		return fmt.Errorf("create temp card ids table: %w", err)
 	}
@@ -144,7 +156,8 @@ func replaceCards(ctx context.Context, execer sqlExecer, rows []CardRow) error {
 		return fmt.Errorf("clear temp card ids table: %w", err)
 	}
 	for _, row := range rows {
-		if _, err := execCardUpsert(ctx, execer, row); err != nil {
+		_, modified := updatedIDs[row.RiftboundID]
+		if _, err := execCardUpsert(ctx, execer, row, nowUTC, modified); err != nil {
 			return fmt.Errorf("upsert card %s: %w", row.RiftboundID, err)
 		}
 		if _, err := execer.ExecContext(ctx, `INSERT INTO _snapshot_card_ids (riftbound_id) VALUES (?)`, row.RiftboundID); err != nil {
@@ -228,11 +241,17 @@ func (s *Store) SyncSnapshot(ctx context.Context, cards []*domain.Card, sets []*
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+
 	diff, err := computeCardDiff(ctx, tx, cardRows)
 	if err != nil {
 		return SnapshotDiff{}, err
 	}
-	if err := replaceCards(ctx, tx, cardRows); err != nil {
+	updatedIDs := make(map[string]struct{}, len(diff.Updated))
+	for _, id := range diff.Updated {
+		updatedIDs[id] = struct{}{}
+	}
+	if err := replaceCards(ctx, tx, cardRows, updatedIDs, nowUTC); err != nil {
 		return SnapshotDiff{}, fmt.Errorf("replace cards: %w", err)
 	}
 	if err := replaceSets(ctx, tx, setRows); err != nil {
@@ -241,7 +260,7 @@ func (s *Store) SyncSnapshot(ctx context.Context, cards []*domain.Card, sets []*
 	if err := rebuildCardsFTS(ctx, tx); err != nil {
 		return SnapshotDiff{}, fmt.Errorf("rebuild fts: %w", err)
 	}
-	if err := markSnapshotAndAttemptOK(ctx, tx, len(cardRows), metadata.BuildID); err != nil {
+	if err := markSnapshotAndAttemptOK(ctx, tx, len(cardRows), metadata.BuildID, nowUTC); err != nil {
 		return SnapshotDiff{}, fmt.Errorf("mark snapshot and attempt ok: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -250,8 +269,7 @@ func (s *Store) SyncSnapshot(ctx context.Context, cards []*domain.Card, sets []*
 	return diff, nil
 }
 
-func markSnapshotAndAttemptOK(ctx context.Context, execer sqlExecer, cardCount int, buildID string) error {
-	now := time.Now().UTC().Format(time.RFC3339)
+func markSnapshotAndAttemptOK(ctx context.Context, execer sqlExecer, cardCount int, buildID, nowUTC string) error {
 	var publishedBuild sql.NullString
 	if buildID != "" {
 		publishedBuild = sql.NullString{String: buildID, Valid: true}
@@ -265,7 +283,7 @@ func markSnapshotAndAttemptOK(ctx context.Context, execer sqlExecer, cardCount i
 		    last_attempt_status = ?,
 		    last_attempt_error = NULL
 		WHERE id = 1
-	`, now, cardCount, publishedBuild, now, string(domain.SyncStatusOK))
+	`, nowUTC, cardCount, publishedBuild, nowUTC, string(domain.SyncStatusOK))
 	if err != nil {
 		return err
 	}

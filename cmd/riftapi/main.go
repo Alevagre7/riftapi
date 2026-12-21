@@ -33,7 +33,10 @@ func main() {
 	slog.SetDefault(logger)
 
 	if len(os.Args) > 1 && os.Args[1] == "--healthcheck" {
-		runHealthcheck(cfg, logger)
+		if err := runHealthcheck(cfg); err != nil {
+			logger.Error("healthcheck failed", "err", err)
+			os.Exit(1)
+		}
 		return
 	}
 	if err := cfg.Validate(); err != nil {
@@ -48,19 +51,11 @@ func main() {
 	}
 	defer func() { _ = st.Close() }()
 
-	addr := net.JoinHostPort(cfg.APIBind, strconv.Itoa(cfg.APIPort))
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           api.NewServerWithMinCardCount(st, cfg.SyncMinCardCount).WithLogger(logger).Routes(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	srv := newHTTPServer(cfg, st, logger)
 
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Info("riftapi listening", "addr", addr, "db", cfg.DatabasePath, "log_level", cfg.LogLevel)
+		logger.Info("riftapi listening", "addr", srv.Addr, "db", cfg.DatabasePath, "log_level", cfg.LogLevel)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
@@ -83,22 +78,35 @@ func main() {
 	}
 }
 
-func runHealthcheck(cfg *config.Config, logger *slog.Logger) {
+func newHTTPServer(cfg *config.Config, st *store.Store, logger *slog.Logger) *http.Server {
+	addr := net.JoinHostPort(cfg.APIBind, strconv.Itoa(cfg.APIPort))
+	return &http.Server{
+		Addr:              addr,
+		Handler:           api.NewServerWithMinCardCount(st, cfg.SyncMinCardCount).WithLogger(logger).Routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+func healthcheckURL(cfg *config.Config) string {
 	host := cfg.APIBind
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
-	url := fmt.Sprintf("http://%s/health", net.JoinHostPort(host, strconv.Itoa(cfg.APIPort)))
+	return fmt.Sprintf("http://%s/health", net.JoinHostPort(host, strconv.Itoa(cfg.APIPort)))
+}
+
+func runHealthcheck(cfg *config.Config) error {
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := client.Get(healthcheckURL(cfg))
 	if err != nil {
-		logger.Error("healthcheck failed", "err", err)
-		os.Exit(1)
+		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		logger.Error("healthcheck unhealthy", "status", resp.StatusCode)
-		os.Exit(1)
+		return fmt.Errorf("healthcheck returned status %d", resp.StatusCode)
 	}
-	os.Exit(0)
+	return nil
 }

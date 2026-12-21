@@ -8,7 +8,17 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
+)
+
+const (
+	// cardSelectCols projects cards.updated_at into $.metadata.updated_on at
+	// read time without mutating the stored payload bytes.
+	cardSelectCols = `riftbound_id, public_code, set_id, collector_number, name, clean_name, ` +
+		`CASE WHEN updated_at IS NOT NULL THEN json_set(payload, '$.metadata.updated_on', updated_at) ELSE payload END`
+	cardSelectColsAliased = `c.riftbound_id, c.public_code, c.set_id, c.collector_number, c.name, c.clean_name, ` +
+		`CASE WHEN c.updated_at IS NOT NULL THEN json_set(c.payload, '$.metadata.updated_on', c.updated_at) ELSE c.payload END`
 )
 
 // CardRow is the database-level representation of a Card. The full
@@ -73,10 +83,7 @@ func escapeLikePattern(query string) string {
 // "ogn-011") or sql.ErrNoRows if no such card exists. The match is
 // case-insensitive.
 func (s *Store) GetCardByRiftboundID(ctx context.Context, id string) (*CardRow, error) {
-	const q = `
-		SELECT riftbound_id, public_code, set_id, collector_number, name, clean_name, payload
-		FROM cards WHERE riftbound_id = ? COLLATE NOCASE
-	`
+	const q = `SELECT ` + cardSelectCols + ` FROM cards WHERE riftbound_id = ? COLLATE NOCASE`
 	return scanCardRow(s.db.QueryRowContext(ctx, q, id))
 }
 
@@ -90,16 +97,15 @@ func (s *Store) ListCardVariants(ctx context.Context, riftboundID string) (*Card
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	base, err := scanCardRow(tx.QueryRowContext(ctx, `
-		SELECT riftbound_id, public_code, set_id, collector_number, name, clean_name, payload
-		FROM cards WHERE riftbound_id = ? COLLATE NOCASE
-	`, riftboundID))
+	base, err := scanCardRow(tx.QueryRowContext(ctx,
+		`SELECT `+cardSelectCols+` FROM cards WHERE riftbound_id = ? COLLATE NOCASE`,
+		riftboundID))
 	if err != nil {
 		return nil, nil, err
 	}
 
 	variants, err := scanCardRows(ctx, tx, `
-		SELECT riftbound_id, public_code, set_id, collector_number, name, clean_name, payload
+		SELECT `+cardSelectCols+`
 		FROM cards
 		WHERE set_id = ? COLLATE NOCASE AND collector_number = ?
 		ORDER BY riftbound_id ASC
@@ -118,7 +124,7 @@ func (s *Store) ListCardVariants(ctx context.Context, riftboundID string) (*Card
 // so an exact name lookup must not discard all but the first row.
 func (s *Store) SearchCardsByExactName(ctx context.Context, name string) ([]*CardRow, error) {
 	const q = `
-		SELECT riftbound_id, public_code, set_id, collector_number, name, clean_name, payload
+		SELECT ` + cardSelectCols + `
 		FROM cards WHERE name = ? COLLATE NOCASE
 		ORDER BY name, set_id, collector_number, riftbound_id
 	`
@@ -131,7 +137,7 @@ func (s *Store) SearchCardsByExactName(ctx context.Context, name string) ([]*Car
 func (s *Store) SearchCardsByName(ctx context.Context, query string, limit int) ([]*CardRow, error) {
 	pattern := escapeLikePattern(query)
 	q := `
-		SELECT riftbound_id, public_code, set_id, collector_number, name, clean_name, payload
+		SELECT ` + cardSelectCols + `
 		FROM cards
 		WHERE name COLLATE NOCASE LIKE ? ESCAPE '\'
 		   OR clean_name COLLATE NOCASE LIKE ? ESCAPE '\'
@@ -176,10 +182,7 @@ func (s *Store) CountCards(ctx context.Context) (int, error) {
 // GetRandomCard returns one card chosen uniformly at random from the
 // store, or sql.ErrNoRows if the store is empty.
 func (s *Store) GetRandomCard(ctx context.Context) (*CardRow, error) {
-	const q = `
-		SELECT riftbound_id, public_code, set_id, collector_number, name, clean_name, payload
-		FROM cards ORDER BY RANDOM() LIMIT 1
-	`
+	const q = `SELECT ` + cardSelectCols + ` FROM cards ORDER BY RANDOM() LIMIT 1`
 	return scanCardRow(s.db.QueryRowContext(ctx, q))
 }
 
@@ -199,6 +202,7 @@ type ListCardsOptions struct {
 	AlternateArt *bool
 	Overnumbered *bool
 	Signature    *bool
+	UpdatedSince *time.Time
 	Sort         string
 	Dir          int
 	Page         int
@@ -282,6 +286,10 @@ func (s *Store) queryCards(ctx context.Context, opts ListCardsOptions, ftsQuery 
 		where = append(where, "json_extract(c.payload, '$.metadata.signature') = ?")
 		args = append(args, boolToSQLiteInt(*opts.Signature))
 	}
+	if opts.UpdatedSince != nil {
+		where = append(where, "c.updated_at IS NOT NULL AND c.updated_at >= ?")
+		args = append(args, opts.UpdatedSince.UTC().Format(time.RFC3339))
+	}
 
 	whereClause := ""
 	if len(where) > 0 {
@@ -296,8 +304,8 @@ func (s *Store) queryCards(ctx context.Context, opts ListCardsOptions, ftsQuery 
 
 	_, size, offset := NormalizePagination(opts.Page, opts.Size)
 
-	orderBy := orderClauseFor(opts.Sort, opts.Dir, ftsQuery != "")
-	query := "SELECT c.riftbound_id, c.public_code, c.set_id, c.collector_number, c.name, c.clean_name, c.payload " +
+	orderBy := orderClauseFor(opts.Sort, opts.Dir, ftsQuery != "", opts.UpdatedSince != nil)
+	query := "SELECT " + cardSelectColsAliased + " " +
 		fromClause + whereClause + " ORDER BY " + orderBy + " LIMIT ? OFFSET ?"
 	args = append(args, size, offset)
 
@@ -318,7 +326,7 @@ func boolToSQLiteInt(b bool) int {
 	return 0
 }
 
-func orderClauseFor(sortField string, dir int, hasFTS bool) string {
+func orderClauseFor(sortField string, dir int, hasFTS, hasUpdatedSince bool) string {
 	direction := "ASC"
 	if dir == -1 {
 		direction = "DESC"
@@ -338,6 +346,9 @@ func orderClauseFor(sortField string, dir int, hasFTS bool) string {
 				return "bm25(cards_fts, 0.0, 10.0, 8.0, 1.0) DESC, c.name DESC, c.riftbound_id DESC"
 			}
 			return "bm25(cards_fts, 0.0, 10.0, 8.0, 1.0) ASC, c.name ASC, c.riftbound_id ASC"
+		}
+		if hasUpdatedSince {
+			return "c.updated_at DESC, c.name ASC, c.riftbound_id ASC"
 		}
 		return "c.name " + direction + ", c.riftbound_id ASC"
 	}

@@ -2,15 +2,18 @@ package api_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xalevagre7/riftapi/internal/api"
 	"github.com/xalevagre7/riftapi/internal/domain"
@@ -438,6 +441,189 @@ func TestSetsAndUnsupportedRoutes(t *testing.T) {
 	for _, p := range []string{"/cards/tcgplayer/1", "/sets/uuid", "/sets/tcgplayer/1", "/sets/cardmarket/1"} {
 		if r := do(t, srv, p); r.Code != http.StatusNotFound {
 			t.Errorf("%s status = %d, want 404", p, r.Code)
+		}
+	}
+}
+
+func TestCards_UpdatedSinceAndMetadataUpdatedOnProjection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "updated-since.db")
+	st := storetest.OpenStore(t, path)
+
+	c1 := storetest.SampleCard("ogn-001", "Zebra", "OGN", 1)
+	c1.Classification = domain.Classification{Type: "Unit", Rarity: "Rare", Domain: []string{"Fury"}}
+	c1.Text = domain.Text{Rich: "<p>alpha rules</p>", Plain: "alpha rules"}
+	c2 := storetest.SampleCard("ogn-002", "Alpha", "OGN", 2)
+	c2.Classification = domain.Classification{Type: "Unit", Rarity: "Rare", Domain: []string{"Fury"}}
+	c2.Text = domain.Text{Rich: "<p>alpha rules</p>", Plain: "alpha rules"}
+	c2a := storetest.SampleCard("ogn-002a", "Alpha", "OGN", 2)
+	c2a.Classification = domain.Classification{Type: "Unit", Rarity: "Rare", Domain: []string{"Fury"}}
+	c2a.Text = domain.Text{Rich: "<p>alpha rules</p>", Plain: "alpha rules"}
+	c2a.Metadata.AlternateArt = true
+	c3 := storetest.SampleCard("unl-001", "Middle", "UNL", 1)
+	c3.Classification = domain.Classification{Type: "Spell", Rarity: "Common", Domain: []string{"Mind"}}
+	c3.Text = domain.Text{Rich: "<p>alpha rules</p>", Plain: "alpha rules"}
+	c4 := storetest.SampleCard("ven-001", "Legacy", "VEN", 1)
+	c4.Text = domain.Text{Rich: "<p>alpha rules</p>", Plain: "alpha rules"}
+
+	storetest.SeedSnapshot(t, st, []*domain.Card{c1, c2, c2a, c3, c4}, []*domain.Set{
+		storetest.SampleSet("OGN", "Origins", 3),
+		storetest.SampleSet("UNL", "Unleashed", 1),
+		storetest.SampleSet("VEN", "Vendetta", 1),
+	}, "b1")
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	for id, ts := range map[string]any{
+		"ogn-001":  "2026-05-01T12:00:00Z", // newer, name Zebra
+		"ogn-002":  "2026-05-03T10:00:00Z", // tied newest, name Alpha
+		"ogn-002a": "2026-05-03T10:00:00Z", // tied newest, name Alpha (tie-break riftbound_id)
+		"unl-001":  "2026-05-02T08:00:00Z", // middle date, name Middle
+		"ven-001":  nil,                    // pre-004 NULL timestamp
+	} {
+		if _, err := db.Exec(`UPDATE cards SET updated_at = ? WHERE riftbound_id = ?`, ts, id); err != nil {
+			t.Fatalf("set updated_at for %s: %v", id, err)
+		}
+	}
+
+	srv := newTestServer(t, st, 1)
+
+	// Invalid updated_since -> 400.
+	for _, bad := range []string{
+		"/cards?updated_since=not-a-date",
+		"/cards?updated_since=2026-02-30",
+		"/cards?updated_since=2026-05-01%2012:00:00",
+	} {
+		if r := do(t, srv, bad); r.Code != http.StatusBadRequest {
+			t.Errorf("%s status = %d, want 400 (body=%s)", bad, r.Code, r.Body.String())
+		}
+	}
+
+	// YYYY-MM-DD interpreted as T00:00:00Z, excludes NULL, default sort updated_at DESC, name ASC.
+	dateRR := do(t, srv, "/cards?updated_since=2026-05-01")
+	if dateRR.Code != http.StatusOK {
+		t.Fatalf("YYYY-MM-DD status = %d, want 200 (body=%s)", dateRR.Code, dateRR.Body.String())
+	}
+	var env struct {
+		Total int           `json:"total"`
+		Pages int           `json:"pages"`
+		Items []domain.Card `json:"items"`
+	}
+	if err := json.NewDecoder(dateRR.Body).Decode(&env); err != nil {
+		t.Fatalf("decode /cards?updated_since=2026-05-01: %v", err)
+	}
+	if env.Total != 4 {
+		t.Fatalf("total = %d, want 4 (NULL row excluded)", env.Total)
+	}
+	gotIDs := []string{env.Items[0].RiftboundID, env.Items[1].RiftboundID, env.Items[2].RiftboundID, env.Items[3].RiftboundID}
+	wantIDs := []string{"ogn-002", "ogn-002a", "unl-001", "ogn-001"}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("default order = %v, want %v", gotIDs, wantIDs)
+	}
+	if env.Items[0].Metadata.UpdatedOn == nil || *env.Items[0].Metadata.UpdatedOn != "2026-05-03T10:00:00Z" {
+		t.Fatalf("projected updated_on = %v, want 2026-05-03T10:00:00Z", env.Items[0].Metadata.UpdatedOn)
+	}
+
+	// RFC3339 with timezone offset is normalized to UTC (14:00+02:00 == 12:00Z).
+	tzRR := do(t, srv, "/cards?updated_since=2026-05-01T14:00:00%2B02:00")
+	if tzRR.Code != http.StatusOK {
+		t.Fatalf("RFC3339 offset status = %d, want 200 (body=%s)", tzRR.Code, tzRR.Body.String())
+	}
+	_ = json.NewDecoder(tzRR.Body).Decode(&env)
+	if env.Total != 4 {
+		t.Fatalf("RFC3339 offset total = %d, want 4", env.Total)
+	}
+
+	// Composed with filters, explicit sort, and pagination.
+	compRR := do(t, srv, "/cards?updated_since=2026-05-01T00:00:00Z&set_id=OGN&type=Unit&rarity=Rare&domain=Fury&sort=name&page=1&size=2")
+	if compRR.Code != http.StatusOK {
+		t.Fatalf("composed status = %d, want 200 (body=%s)", compRR.Code, compRR.Body.String())
+	}
+	_ = json.NewDecoder(compRR.Body).Decode(&env)
+	if env.Total != 3 || env.Pages != 2 || len(env.Items) != 2 {
+		t.Fatalf("composed envelope = total:%d pages:%d len:%d, want 3/2/2", env.Total, env.Pages, len(env.Items))
+	}
+	if env.Items[0].RiftboundID != "ogn-002" || env.Items[1].RiftboundID != "ogn-002a" {
+		t.Fatalf("composed sorted items = [%s, %s], want [ogn-002, ogn-002a]", env.Items[0].RiftboundID, env.Items[1].RiftboundID)
+	}
+
+	// Verify metadata.updated_on projection across every card read endpoint.
+	assertUpdatedOn := func(endpoint string, card domain.Card, want *string) {
+		t.Helper()
+		if want == nil {
+			if card.Metadata.UpdatedOn != nil {
+				t.Errorf("%s updated_on = %q, want nil", endpoint, *card.Metadata.UpdatedOn)
+			}
+			return
+		}
+		if card.Metadata.UpdatedOn == nil || *card.Metadata.UpdatedOn != *want {
+			t.Errorf("%s updated_on = %v, want %q", endpoint, card.Metadata.UpdatedOn, *want)
+		}
+	}
+
+	wantOGN1 := "2026-05-01T12:00:00Z"
+	wantOGN2 := "2026-05-03T10:00:00Z"
+
+	var single domain.Card
+	_ = json.NewDecoder(do(t, srv, "/cards/ogn-001").Body).Decode(&single)
+	assertUpdatedOn("/cards/ogn-001", single, &wantOGN1)
+
+	single = domain.Card{}
+	_ = json.NewDecoder(do(t, srv, "/cards/ven-001").Body).Decode(&single)
+	assertUpdatedOn("/cards/ven-001", single, nil)
+
+	var rbArr []domain.Card
+	_ = json.NewDecoder(do(t, srv, "/cards/riftbound/ogn-001").Body).Decode(&rbArr)
+	if len(rbArr) != 1 {
+		t.Fatalf("/cards/riftbound/ogn-001 len = %d, want 1", len(rbArr))
+	}
+	assertUpdatedOn("/cards/riftbound/ogn-001", rbArr[0], &wantOGN1)
+
+	var envResp struct {
+		Items []domain.Card `json:"items"`
+	}
+	_ = json.NewDecoder(do(t, srv, "/cards/search?query=alpha&set_id=UNL").Body).Decode(&envResp)
+	if len(envResp.Items) != 1 {
+		t.Fatalf("/cards/search len = %d, want 1", len(envResp.Items))
+	}
+	wantUNL := "2026-05-02T08:00:00Z"
+	assertUpdatedOn("/cards/search", envResp.Items[0], &wantUNL)
+
+	envResp.Items = nil
+	_ = json.NewDecoder(do(t, srv, "/cards/name?exact=Legacy").Body).Decode(&envResp)
+	if len(envResp.Items) != 1 {
+		t.Fatalf("/cards/name?exact=Legacy len = %d, want 1", len(envResp.Items))
+	}
+	assertUpdatedOn("/cards/name?exact=Legacy", envResp.Items[0], nil)
+
+	envResp.Items = nil
+	_ = json.NewDecoder(do(t, srv, "/cards/name?fuzzy=Zebra").Body).Decode(&envResp)
+	if len(envResp.Items) != 1 {
+		t.Fatalf("/cards/name?fuzzy=Zebra len = %d, want 1", len(envResp.Items))
+	}
+	assertUpdatedOn("/cards/name?fuzzy=Zebra", envResp.Items[0], &wantOGN1)
+
+	envResp.Items = nil
+	_ = json.NewDecoder(do(t, srv, "/cards/variants/ogn-002").Body).Decode(&envResp)
+	if len(envResp.Items) != 2 {
+		t.Fatalf("/cards/variants/ogn-002 len = %d, want 2", len(envResp.Items))
+	}
+	assertUpdatedOn("/cards/variants/ogn-002[0]", envResp.Items[0], &wantOGN2)
+	assertUpdatedOn("/cards/variants/ogn-002[1]", envResp.Items[1], &wantOGN2)
+
+	// /cards/random returns RFC3339 updated_on for non-NULL rows and nil for ven-001.
+	var randCard domain.Card
+	_ = json.NewDecoder(do(t, srv, "/cards/random").Body).Decode(&randCard)
+	if randCard.RiftboundID == "ven-001" {
+		assertUpdatedOn("/cards/random(ven-001)", randCard, nil)
+	} else {
+		if randCard.Metadata.UpdatedOn == nil {
+			t.Errorf("/cards/random(%s) updated_on = nil, want RFC3339", randCard.RiftboundID)
+		} else if _, err := time.Parse(time.RFC3339, *randCard.Metadata.UpdatedOn); err != nil {
+			t.Errorf("/cards/random(%s) updated_on = %q not RFC3339: %v", randCard.RiftboundID, *randCard.Metadata.UpdatedOn, err)
 		}
 	}
 }

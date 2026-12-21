@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xalevagre7/riftapi/internal/store"
 )
@@ -109,6 +110,10 @@ func parseListOptions(r *http.Request) (store.ListCardsOptions, error) {
 	if err != nil {
 		return store.ListCardsOptions{}, err
 	}
+	updatedSince, err := parseOptionalTimePtr(q.Get("updated_since"), "updated_since")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
 
 	return store.ListCardsOptions{
 		SetID:        strings.TrimSpace(q.Get("set_id")),
@@ -122,6 +127,7 @@ func parseListOptions(r *http.Request) (store.ListCardsOptions, error) {
 		AlternateArt: altArt,
 		Overnumbered: overnumbered,
 		Signature:    signature,
+		UpdatedSince: updatedSince,
 		Sort:         sort,
 		Dir:          dir,
 		Page:         page,
@@ -160,4 +166,22 @@ func parseOptionalBoolPtr(value, name string) (*bool, error) {
 		return nil, fmt.Errorf("%s must be a boolean", name)
 	}
 	return &b, nil
+}
+
+// parseOptionalTimePtr accepts RFC3339 timestamps (normalized to UTC) or
+// YYYY-MM-DD dates (interpreted as YYYY-MM-DDT00:00:00Z).
+func parseOptionalTimePtr(value, name string) (*time.Time, error) {
+	s := strings.TrimSpace(value)
+	if s == "" {
+		return nil, nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		u := t.UTC()
+		return &u, nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		u := t.UTC()
+		return &u, nil
+	}
+	return nil, fmt.Errorf("%s must be RFC3339 or YYYY-MM-DD", name)
 }

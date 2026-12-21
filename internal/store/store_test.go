@@ -53,8 +53,8 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(1) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if n != 3 {
-		t.Errorf("expected exactly 3 applied migrations, got %d", n)
+	if n != 4 {
+		t.Errorf("expected exactly 4 applied migrations, got %d", n)
 	}
 }
 
@@ -135,6 +135,91 @@ func TestMigrate_UpgradesPreFTS5Database(t *testing.T) {
 	}
 }
 
+func TestMigrate_UpgradesPre004Database(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pre-004.db")
+	db := openRawDB(t, path)
+	if _, err := db.Exec(`
+		CREATE TABLE cards (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			riftbound_id TEXT UNIQUE NOT NULL,
+			public_code TEXT,
+			set_id TEXT NOT NULL,
+			collector_number INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			clean_name TEXT NOT NULL DEFAULT '',
+			payload JSON NOT NULL,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE VIRTUAL TABLE cards_fts USING fts5(
+			riftbound_id UNINDEXED,
+			name,
+			clean_name,
+			plain_text,
+			tokenize = 'unicode61 remove_diacritics 2'
+		);
+		CREATE TABLE sets (set_id TEXT PRIMARY KEY, card_count INTEGER NOT NULL, payload JSON NOT NULL);
+		CREATE TABLE sync_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			published_at TIMESTAMP,
+			published_card_count INTEGER,
+			published_build_id TEXT,
+			last_attempt_at TIMESTAMP,
+			last_attempt_status TEXT,
+			last_attempt_error TEXT
+		);
+		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+		INSERT INTO schema_migrations(version) VALUES ('001'), ('002'), ('003');
+		INSERT INTO sync_state(id, published_at, published_card_count, published_build_id, last_attempt_at, last_attempt_status)
+		VALUES (1, '2026-08-01T03:04:05Z', 1, 'build-003', '2026-08-01T03:04:05Z', 'ok');
+	`); err != nil {
+		t.Fatalf("seed pre-004 DB: %v", err)
+	}
+	card := storetest.SampleCard("ogn-011", "Abandon", "OGN", 11)
+	payload, _ := json.Marshal(card)
+	if _, err := db.Exec(
+		`INSERT INTO cards (riftbound_id, set_id, collector_number, name, clean_name, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		card.RiftboundID, card.Set.SetID, card.CollectorNumber, card.Name, card.Metadata.CleanName, payload, "2026-08-01 03:04:05",
+	); err != nil {
+		t.Fatalf("insert pre-004 card: %v", err)
+	}
+	_ = db.Close()
+
+	st := storetest.OpenStore(t, path)
+	raw := openRawDB(t, path)
+	var firstSeen, updatedAt sql.NullString
+	if err := raw.QueryRow(`SELECT first_seen_at, updated_at FROM cards WHERE riftbound_id = 'ogn-011'`).Scan(&firstSeen, &updatedAt); err != nil {
+		t.Fatalf("query migrated card timestamps: %v", err)
+	}
+	if firstSeen.Valid || updatedAt.Valid {
+		t.Fatalf("pre-004 timestamps = (%+v, %+v), want both NULL", firstSeen, updatedAt)
+	}
+
+	var idxCount int
+	if err := raw.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='idx_cards_updated_at'`).Scan(&idxCount); err != nil || idxCount != 1 {
+		t.Fatalf("idx_cards_updated_at count = (%d, %v), want 1", idxCount, err)
+	}
+
+	// Read projection leaves metadata.updated_on as null for pre-004 cards.
+	got, err := st.GetCardByRiftboundID(context.Background(), "ogn-011")
+	if err != nil {
+		t.Fatalf("GetCardByRiftboundID: %v", err)
+	}
+	var decoded domain.Card
+	if err := json.Unmarshal(got.Payload, &decoded); err != nil {
+		t.Fatalf("unmarshal projected card: %v", err)
+	}
+	if decoded.Metadata.UpdatedOn != nil {
+		t.Fatalf("metadata.updated_on = %q, want nil", *decoded.Metadata.UpdatedOn)
+	}
+
+	// UpdatedSince excludes NULL pre-004 rows.
+	since := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	rows, total, err := st.ListCards(context.Background(), store.ListCardsOptions{UpdatedSince: &since})
+	if err != nil || total != 0 || len(rows) != 0 {
+		t.Fatalf("ListCards(updated_since=2000-01-01) = (%d, %v, %v), want empty", total, names(rows), err)
+	}
+}
+
 func TestMigrate_LegacySuccessfulStatePreservesFacts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-success.db")
 	seedLegacyDatabase(t, path, "ok", "2026-08-01T03:04:05Z", 42, "build-old", "", 3)
@@ -180,7 +265,7 @@ func seedLegacyDatabase(t *testing.T, path, status, timestamp string, cardCount 
 	t.Helper()
 	db := openRawDB(t, path)
 	if _, err := db.Exec(`
-		CREATE TABLE cards (id INTEGER PRIMARY KEY, riftbound_id TEXT, set_id TEXT DEFAULT '', collector_number INTEGER DEFAULT 0, name TEXT DEFAULT '', clean_name TEXT DEFAULT '', payload JSON DEFAULT '{}');
+		CREATE TABLE cards (id INTEGER PRIMARY KEY, riftbound_id TEXT, public_code TEXT, set_id TEXT DEFAULT '', collector_number INTEGER DEFAULT 0, name TEXT DEFAULT '', clean_name TEXT DEFAULT '', payload JSON DEFAULT '{}');
 		CREATE TABLE sets (set_id TEXT PRIMARY KEY, card_count INTEGER, payload JSON);
 		CREATE TABLE sync_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_sync_at TIMESTAMP, last_status TEXT, last_card_count INTEGER, last_build_id TEXT, last_error TEXT);
 		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
@@ -443,6 +528,132 @@ func TestStore_SyncSnapshot_WritesCanonicalRFC3339Timestamps(t *testing.T) {
 	}
 	if _, err := time.Parse(time.RFC3339, attAt); err != nil {
 		t.Errorf("failed last_attempt_at %q is not canonical RFC3339: %v", attAt, err)
+	}
+}
+
+func TestStore_SyncSnapshot_TracksCardTimestampsWithoutMutatingPayload(t *testing.T) {
+	s, path := storetest.NewStore(t)
+	ctx := context.Background()
+	db := openRawDB(t, path)
+
+	c1 := storetest.SampleCard("ogn-001", "Alpha", "OGN", 1)
+	c2 := storetest.SampleCard("ogn-002", "Beta", "OGN", 2)
+	set := []*domain.Set{storetest.SampleSet("OGN", "Origins", 2)}
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2}, set, "b1")
+
+	readTimestamps := func(id string) (sql.NullString, sql.NullString) {
+		t.Helper()
+		var firstSeen, updatedAt sql.NullString
+		if err := db.QueryRow(`SELECT first_seen_at, updated_at FROM cards WHERE riftbound_id = ?`, id).Scan(&firstSeen, &updatedAt); err != nil {
+			t.Fatalf("read timestamps for %s: %v", id, err)
+		}
+		return firstSeen, updatedAt
+	}
+	readStoredUpdatedOn := func(id string) *string {
+		t.Helper()
+		var raw []byte
+		if err := db.QueryRow(`SELECT payload FROM cards WHERE riftbound_id = ?`, id).Scan(&raw); err != nil {
+			t.Fatalf("read raw payload for %s: %v", id, err)
+		}
+		var card domain.Card
+		if err := json.Unmarshal(raw, &card); err != nil {
+			t.Fatalf("unmarshal raw payload for %s: %v", id, err)
+		}
+		return card.Metadata.UpdatedOn
+	}
+
+	// New cards receive identical canonical RFC3339 first_seen_at and updated_at.
+	fs1, ua1 := readTimestamps("ogn-001")
+	if !fs1.Valid || !ua1.Valid || fs1.String != ua1.String {
+		t.Fatalf("new card timestamps = (%+v, %+v), want equal non-null", fs1, ua1)
+	}
+	if _, err := time.Parse(time.RFC3339, ua1.String); err != nil {
+		t.Fatalf("card updated_at %q is not RFC3339: %v", ua1.String, err)
+	}
+	if got := readStoredUpdatedOn("ogn-001"); got != nil {
+		t.Fatalf("stored payload mutated with updated_on=%q", *got)
+	}
+
+	// Simulate c1 as a pre-004 NULL row and c2 with historical timestamps.
+	if _, err := db.Exec(`UPDATE cards SET first_seen_at = NULL, updated_at = NULL WHERE riftbound_id = 'ogn-001'`); err != nil {
+		t.Fatalf("reset c1 timestamps: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE cards SET first_seen_at = '2026-01-01T00:00:00Z', updated_at = '2026-01-02T00:00:00Z' WHERE riftbound_id = 'ogn-002'`); err != nil {
+		t.Fatalf("seed c2 timestamps: %v", err)
+	}
+
+	// Second sync: c1 unchanged (NULL stays NULL), c2 unchanged (preserved), c3 new.
+	c3 := storetest.SampleCard("ogn-003", "Gamma", "OGN", 3)
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2, c3}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 3)}, "b2")
+
+	fs1, ua1 = readTimestamps("ogn-001")
+	if fs1.Valid || ua1.Valid {
+		t.Fatalf("unchanged NULL card got timestamps (%+v, %+v)", fs1, ua1)
+	}
+	fs2, ua2 := readTimestamps("ogn-002")
+	if fs2.String != "2026-01-01T00:00:00Z" || ua2.String != "2026-01-02T00:00:00Z" {
+		t.Fatalf("unchanged card timestamps = (%+v, %+v), want preserved historical", fs2, ua2)
+	}
+	fs3, ua3 := readTimestamps("ogn-003")
+	if !fs3.Valid || !ua3.Valid || fs3.String != ua3.String {
+		t.Fatalf("new c3 timestamps = (%+v, %+v), want equal non-null", fs3, ua3)
+	}
+
+	// Pin c3 earlier so updated_since ordering is unambiguous even within the same second.
+	if _, err := db.Exec(`UPDATE cards SET first_seen_at = '2026-02-01T00:00:00Z', updated_at = '2026-02-01T00:00:00Z' WHERE riftbound_id = 'ogn-003'`); err != nil {
+		t.Fatalf("seed c3 timestamps: %v", err)
+	}
+
+	// Third sync: c1 modified (was NULL -> both set), c2 modified (first_seen preserved, updated bumped), c3 unchanged.
+	c1Mod := storetest.SampleCard("ogn-001", "Alpha Revised", "OGN", 1)
+	c2Mod := storetest.SampleCard("ogn-002", "Beta Revised", "OGN", 2)
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1Mod, c2Mod, c3}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 3)}, "b3")
+
+	fs1, ua1 = readTimestamps("ogn-001")
+	if !fs1.Valid || !ua1.Valid || fs1.String != ua1.String {
+		t.Fatalf("modified pre-004 card timestamps = (%+v, %+v), want both set to now", fs1, ua1)
+	}
+	fs2, ua2 = readTimestamps("ogn-002")
+	if fs2.String != "2026-01-01T00:00:00Z" || ua2.String == "2026-01-02T00:00:00Z" || !ua2.Valid {
+		t.Fatalf("modified c2 timestamps = (%+v, %+v), want first_seen preserved and updated bumped", fs2, ua2)
+	}
+	fs3, ua3 = readTimestamps("ogn-003")
+	if fs3.String != "2026-02-01T00:00:00Z" || ua3.String != "2026-02-01T00:00:00Z" {
+		t.Fatalf("unchanged c3 timestamps = (%+v, %+v), want preserved", fs3, ua3)
+	}
+
+	// Stored payloads remain unmutated.
+	for _, id := range []string{"ogn-001", "ogn-002", "ogn-003"} {
+		if got := readStoredUpdatedOn(id); got != nil {
+			t.Errorf("stored payload for %s mutated with updated_on=%q", id, *got)
+		}
+	}
+
+	// Read projection injects updated_at into metadata.updated_on.
+	gotC2, err := s.GetCardByRiftboundID(ctx, "ogn-002")
+	if err != nil {
+		t.Fatalf("GetCardByRiftboundID(ogn-002): %v", err)
+	}
+	var decoded domain.Card
+	if err := json.Unmarshal(gotC2.Payload, &decoded); err != nil {
+		t.Fatalf("unmarshal projected c2: %v", err)
+	}
+	if decoded.Metadata.UpdatedOn == nil || *decoded.Metadata.UpdatedOn != ua2.String {
+		t.Fatalf("projected c2 updated_on = %v, want %q", decoded.Metadata.UpdatedOn, ua2.String)
+	}
+
+	// UpdatedSince defaults to updated_at DESC, name ASC.
+	since := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	rows, total, err := s.ListCards(ctx, store.ListCardsOptions{UpdatedSince: &since})
+	if err != nil {
+		t.Fatalf("ListCards(UpdatedSince): %v", err)
+	}
+	if total != 3 {
+		t.Fatalf("total = %d, want 3", total)
+	}
+	wantOrder := []string{"Alpha Revised", "Beta Revised", "Gamma"}
+	if got := names(rows); !slices.Equal(got, wantOrder) {
+		t.Fatalf("updated_since default order = %v, want %v", got, wantOrder)
 	}
 }
 
