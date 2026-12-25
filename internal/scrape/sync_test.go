@@ -205,7 +205,7 @@ func TestSyncer_Run_RejectsEmptyAndDuplicateViaStore(t *testing.T) {
 		t.Fatalf("empty candidate err = %v, want store rejection", err)
 	}
 
-	// Duplicate candidate.
+	// Duplicate candidate with conflicting card data must still be rejected.
 	dupBody := strings.Replace(string(loadSampleFixture(t)), `"id":"ogn-066a-298"`, `"id":"ogn-011-298"`, 1)
 	upstreamDup := upstreamFromFixture(t, []byte(dupBody))
 	syn.Client = scrape.NewClient(scrape.ClientConfig{BaseURL: upstreamDup.URL, UserAgent: "test"})
@@ -216,6 +216,45 @@ func TestSyncer_Run_RejectsEmptyAndDuplicateViaStore(t *testing.T) {
 
 	if _, err := st.GetCardByRiftboundID(context.Background(), "old-card"); err != nil {
 		t.Errorf("old snapshot lost: %v", err)
+	}
+}
+
+func TestSyncer_Run_DeduplicatesIdenticalDuplicateCards(t *testing.T) {
+	raw := string(loadSampleFixture(t))
+	page, err := scrape.ParsePage([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParsePage: %v", err)
+	}
+	firstCard := string(page.CardJSONs[0])
+	dupBody := strings.Replace(raw, `"items":[`+firstCard, `"items":[`+firstCard+","+firstCard, 1)
+	if dupBody == raw {
+		t.Fatal("failed to inject identical duplicate card into fixture")
+	}
+
+	upstream := upstreamFromFixture(t, []byte(dupBody))
+	st, _ := storetest.NewStore(t)
+	alert := &recordingSender{}
+
+	syn := &scrape.Syncer{
+		Store:    st,
+		Client:   scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test"}),
+		Alert:    alert,
+		MinCount: 8,
+	}
+	if err := syn.Run(context.Background()); err != nil {
+		t.Fatalf("Run with identical duplicate card failed: %v", err)
+	}
+
+	count, err := st.CountCards(context.Background())
+	if err != nil || count != 8 {
+		t.Fatalf("CountCards = (%d, %v), want 8", count, err)
+	}
+	if set, err := st.GetSetByID(context.Background(), "OGN"); err != nil || set.CardCount != 4 {
+		t.Fatalf("OGN set = (%+v, %v), want count 4", set, err)
+	}
+	state, err := st.GetHealthState(context.Background())
+	if err != nil || !stateSnapshotOK(state, 8, "fixture-build-id") {
+		t.Fatalf("state = %+v (err=%v), want 8-card ok snapshot", state, err)
 	}
 }
 

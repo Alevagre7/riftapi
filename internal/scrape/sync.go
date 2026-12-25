@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -15,8 +16,10 @@ import (
 
 // Syncer orchestrates a full sync: fetch the upstream gallery, parse
 // it, transform each card, enforce Spoiler Season thresholds, and publish
-// the candidate atomically to the store. Structural invariants (non-empty
-// cards, no duplicate Riftbound IDs) are enforced inside Store.SyncSnapshot.
+// the candidate atomically to the store. Identical duplicate entries
+// emitted by upstream are skipped with a warning; conflicting duplicates
+// and structural invariants (non-empty cards, no duplicate Riftbound IDs)
+// are enforced inside Store.SyncSnapshot.
 // On failure it records only the latest Sync Attempt and sends an alert.
 // On success with card changes it logs and alerts the snapshot diff summary.
 type Syncer struct {
@@ -118,11 +121,21 @@ func (s *Syncer) buildCandidate(page *Page) *snapshotCandidate {
 		BuildID: page.BuildID,
 	}
 	setsByID := make(map[string]*domain.Set)
+	seenByID := make(map[string]*domain.Card, len(page.CardJSONs))
 	for i, raw := range page.CardJSONs {
 		card, err := TransformCard(raw, page.CollectorMaxBySet)
 		if err != nil {
 			s.Logger.Warn("skip malformed card", "index", i, "err", err)
 			continue
+		}
+		normID := strings.ToLower(strings.TrimSpace(card.RiftboundID))
+		if prev, exists := seenByID[normID]; exists {
+			if reflect.DeepEqual(prev, card) {
+				s.Logger.Warn("skip identical duplicate card", "index", i, "riftbound_id", card.RiftboundID)
+				continue
+			}
+		} else {
+			seenByID[normID] = card
 		}
 		candidate.Cards = append(candidate.Cards, card)
 
