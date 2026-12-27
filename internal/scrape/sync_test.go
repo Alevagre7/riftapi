@@ -3,13 +3,16 @@ package scrape_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xalevagre7/riftapi/internal/domain"
 	"github.com/xalevagre7/riftapi/internal/health"
@@ -219,42 +222,249 @@ func TestSyncer_Run_RejectsEmptyAndDuplicateViaStore(t *testing.T) {
 	}
 }
 
-func TestSyncer_Run_DeduplicatesIdenticalDuplicateCards(t *testing.T) {
+// fixtureWithReplacedCard replaces card at replaceIdx with a copy of card at
+// sourceIdx inside sample.html, simulating Riot's upstream pagination bug where
+// a card at a page boundary is duplicated and another card is dropped.
+func fixtureWithReplacedCard(t *testing.T, sourceIdx, replaceIdx int) []byte {
+	t.Helper()
 	raw := string(loadSampleFixture(t))
 	page, err := scrape.ParsePage([]byte(raw))
 	if err != nil {
 		t.Fatalf("ParsePage: %v", err)
 	}
-	firstCard := string(page.CardJSONs[0])
-	dupBody := strings.Replace(raw, `"items":[`+firstCard, `"items":[`+firstCard+","+firstCard, 1)
-	if dupBody == raw {
-		t.Fatal("failed to inject identical duplicate card into fixture")
+	src := string(page.CardJSONs[sourceIdx])
+	dst := string(page.CardJSONs[replaceIdx])
+	out := strings.Replace(raw, dst, src, 1)
+	if out == raw {
+		t.Fatalf("failed to replace card %d with card %d", replaceIdx, sourceIdx)
 	}
+	return []byte(out)
+}
 
-	upstream := upstreamFromFixture(t, []byte(dupBody))
+// nextDataFromHTML converts a sample HTML fixture into the equivalent
+// /_next/data/{buildId}/en-us/card-gallery.json JSON body.
+func nextDataFromHTML(t *testing.T, html []byte) []byte {
+	t.Helper()
+	s := string(html)
+	start := strings.Index(s, `type="application/json">`)
+	if start < 0 {
+		t.Fatal("missing __NEXT_DATA__ script tag")
+	}
+	s = s[start+len(`type="application/json">`):]
+	end := strings.Index(s, `</script>`)
+	if end < 0 {
+		t.Fatal("missing closing script tag")
+	}
+	var outer struct {
+		Props json.RawMessage `json:"props"`
+	}
+	if err := json.Unmarshal([]byte(s[:end]), &outer); err != nil {
+		t.Fatalf("unmarshal outer __NEXT_DATA__: %v", err)
+	}
+	return outer.Props
+}
+
+func TestSyncer_Run_RecoversDuplicateViaNextDataClean(t *testing.T) {
+	cleanHTML := loadSampleFixture(t)
+	dupHTML := fixtureWithReplacedCard(t, 0, 2) // duplicate ogn-011, drop ogn-066a
+	cleanNextData := nextDataFromHTML(t, cleanHTML)
+
+	var htmlCalls, nextDataCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/en-us/card-gallery/":
+			htmlCalls.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write(dupHTML)
+		case "/_next/data/fixture-build-id/en-us/card-gallery.json":
+			nextDataCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(cleanNextData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
 	st, _ := storetest.NewStore(t)
-	alert := &recordingSender{}
-
 	syn := &scrape.Syncer{
-		Store:    st,
-		Client:   scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test"}),
-		Alert:    alert,
-		MinCount: 8,
+		Store:               st,
+		Client:              scrape.NewClient(scrape.ClientConfig{BaseURL: srv.URL, UserAgent: "test"}),
+		DuplicateRetries:    2,
+		DuplicateRetryDelay: time.Millisecond,
 	}
 	if err := syn.Run(context.Background()); err != nil {
-		t.Fatalf("Run with identical duplicate card failed: %v", err)
+		t.Fatalf("Run: %v", err)
 	}
+	if htmlCalls.Load() != 1 || nextDataCalls.Load() != 1 {
+		t.Fatalf("calls html=%d nextData=%d, want 1 and 1", htmlCalls.Load(), nextDataCalls.Load())
+	}
+	if count, _ := st.CountCards(context.Background()); count != 8 {
+		t.Fatalf("CountCards = %d, want 8", count)
+	}
+	if _, err := st.GetCardByRiftboundID(context.Background(), "ogn-066a"); err != nil {
+		t.Fatalf("dropped card ogn-066a was not recovered: %v", err)
+	}
+}
 
-	count, err := st.CountCards(context.Background())
-	if err != nil || count != 8 {
-		t.Fatalf("CountCards = (%d, %v), want 8", count, err)
+func TestSyncer_Run_RecoversDuplicateViaUnionWithNextData(t *testing.T) {
+	// HTML drops card 2 (ogn-066a) by duplicating card 0 (ogn-011).
+	// _next/data drops card 1 (ogn-066) by duplicating card 0 (ogn-011).
+	// Neither render is clean on its own, but their conflict-free union recovers all 8 cards.
+	dupHTML := fixtureWithReplacedCard(t, 0, 2)
+	dupNextData := nextDataFromHTML(t, fixtureWithReplacedCard(t, 0, 1))
+
+	var htmlCalls, nextDataCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/en-us/card-gallery/":
+			htmlCalls.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write(dupHTML)
+		case "/_next/data/fixture-build-id/en-us/card-gallery.json":
+			nextDataCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(dupNextData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	st, _ := storetest.NewStore(t)
+	syn := &scrape.Syncer{
+		Store:               st,
+		Client:              scrape.NewClient(scrape.ClientConfig{BaseURL: srv.URL, UserAgent: "test"}),
+		DuplicateRetries:    2,
+		DuplicateRetryDelay: time.Millisecond,
+	}
+	if err := syn.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if htmlCalls.Load() != 1 || nextDataCalls.Load() != 1 {
+		t.Fatalf("calls html=%d nextData=%d, want 1 and 1", htmlCalls.Load(), nextDataCalls.Load())
+	}
+	if count, _ := st.CountCards(context.Background()); count != 8 {
+		t.Fatalf("CountCards = %d, want 8", count)
 	}
 	if set, err := st.GetSetByID(context.Background(), "OGN"); err != nil || set.CardCount != 4 {
 		t.Fatalf("OGN set = (%+v, %v), want count 4", set, err)
 	}
-	state, err := st.GetHealthState(context.Background())
-	if err != nil || !stateSnapshotOK(state, 8, "fixture-build-id") {
-		t.Fatalf("state = %+v (err=%v), want 8-card ok snapshot", state, err)
+	for _, id := range []string{"ogn-011", "ogn-066", "ogn-066a"} {
+		if _, err := st.GetCardByRiftboundID(context.Background(), id); err != nil {
+			t.Errorf("card %s missing after union recovery: %v", id, err)
+		}
+	}
+}
+
+func TestSyncer_Run_RecoversDuplicateViaHTMLRetryWhenNextDataFails(t *testing.T) {
+	cleanHTML := loadSampleFixture(t)
+	dupHTML := fixtureWithReplacedCard(t, 0, 2)
+
+	var htmlCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/en-us/card-gallery/":
+			n := htmlCalls.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			if n == 1 {
+				_, _ = w.Write(dupHTML)
+			} else {
+				_, _ = w.Write(cleanHTML)
+			}
+		default:
+			http.NotFound(w, r) // _next/data 404 forces fallback to HTML retries
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	st, _ := storetest.NewStore(t)
+	syn := &scrape.Syncer{
+		Store:               st,
+		Client:              scrape.NewClient(scrape.ClientConfig{BaseURL: srv.URL, UserAgent: "test"}),
+		DuplicateRetries:    3,
+		DuplicateRetryDelay: time.Millisecond,
+	}
+	if err := syn.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if htmlCalls.Load() != 2 {
+		t.Fatalf("htmlCalls = %d, want 2", htmlCalls.Load())
+	}
+	if count, _ := st.CountCards(context.Background()); count != 8 {
+		t.Fatalf("CountCards = %d, want 8", count)
+	}
+}
+
+func TestSyncer_Run_RejectsUnrecoverableIdenticalDuplicatePreservingSnapshot(t *testing.T) {
+	dupHTML := fixtureWithReplacedCard(t, 0, 2) // always drops ogn-066a
+
+	var htmlCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/en-us/card-gallery/" {
+			htmlCalls.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write(dupHTML)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	st, _ := storetest.NewStore(t)
+	alert := &recordingSender{}
+	storetest.SeedSnapshot(t, st, []*domain.Card{storetest.SampleCard("ogn-066a", "Mystic Shot", "OGN", 66)}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 1)}, "old-build")
+
+	syn := &scrape.Syncer{
+		Store:               st,
+		Client:              scrape.NewClient(scrape.ClientConfig{BaseURL: srv.URL, UserAgent: "test"}),
+		Alert:               alert,
+		DuplicateRetries:    2,
+		DuplicateRetryDelay: time.Millisecond,
+	}
+	err := syn.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "duplicate Riftbound ID") {
+		t.Fatalf("Run err = %v, want duplicate Riftbound ID failure", err)
+	}
+	if htmlCalls.Load() != 3 {
+		t.Fatalf("htmlCalls = %d, want 3 (1 initial + 2 retries)", htmlCalls.Load())
+	}
+	if _, err := st.GetCardByRiftboundID(context.Background(), "ogn-066a"); err != nil {
+		t.Errorf("prior complete snapshot was overwritten: %v", err)
+	}
+}
+
+func TestSyncer_Run_DoesNotUnionConflictingCardsAcrossRenders(t *testing.T) {
+	// HTML drops ogn-066a; _next/data drops ogn-066 AND modifies ogn-011's name.
+	// Union must be rejected on conflict; with no clean retry, sync must fail.
+	dupHTML := fixtureWithReplacedCard(t, 0, 2)
+	modifiedHTML := strings.Replace(string(fixtureWithReplacedCard(t, 0, 1)), `"name":"Abandon"`, `"name":"Abandon Edited"`, 1)
+	dupNextData := nextDataFromHTML(t, []byte(modifiedHTML))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/en-us/card-gallery/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write(dupHTML)
+		case "/_next/data/fixture-build-id/en-us/card-gallery.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(dupNextData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	st, _ := storetest.NewStore(t)
+	syn := &scrape.Syncer{
+		Store:               st,
+		Client:              scrape.NewClient(scrape.ClientConfig{BaseURL: srv.URL, UserAgent: "test"}),
+		DuplicateRetries:    1,
+		DuplicateRetryDelay: time.Millisecond,
+	}
+	err := syn.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "duplicate Riftbound ID") {
+		t.Fatalf("Run err = %v, want duplicate rejection when renders conflict", err)
 	}
 }
 

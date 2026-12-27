@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -52,18 +53,34 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 }
 
-// Fetch GETs the card gallery and returns the response body. It retries on
+// Fetch GETs the card gallery HTML and returns the response body.
+func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
+	return c.fetchURL(ctx, c.URL())
+}
+
+// FetchNextData GETs Next.js's JSON data endpoint for the card gallery
+// (/_next/data/{buildID}/en-us/card-gallery.json), which is served from an
+// independent edge cache entry and provides a fast second render when the HTML
+// response contains an upstream pagination-boundary duplicate.
+func (c *Client) FetchNextData(ctx context.Context, buildID string) ([]byte, error) {
+	u := c.NextDataURL(buildID)
+	if u == "" {
+		return nil, fmt.Errorf("empty Next.js build ID")
+	}
+	return c.fetchURL(ctx, u)
+}
+
+// fetchURL GETs targetURL and returns the response body. It retries on
 // network errors, per-request timeouts (while the caller's ctx remains live),
 // HTTP 429 (honoring Retry-After, capped at maxRetryAfter), and 5xx responses
 // with exponential backoff. It does NOT retry on other 4xx statuses.
 //
 // On retry exhaustion, returns the last error wrapped with a
 // "giving up after N attempts" prefix.
-func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
+func (c *Client) fetchURL(ctx context.Context, targetURL string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	url := c.URL()
 
 	var (
 		lastErr    error
@@ -82,7 +99,7 @@ func (c *Client) Fetch(ctx context.Context) ([]byte, error) {
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("creating request: %w", err)
 		}
@@ -193,6 +210,16 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // URL returns the gallery URL the client is configured to fetch.
 func (c *Client) URL() string {
 	return c.cfg.BaseURL + "/en-us/card-gallery/"
+}
+
+// NextDataURL returns the Next.js JSON data URL for buildID, or "" if buildID
+// is empty.
+func (c *Client) NextDataURL(buildID string) string {
+	buildID = strings.TrimSpace(buildID)
+	if buildID == "" {
+		return ""
+	}
+	return c.cfg.BaseURL + "/_next/data/" + url.PathEscape(buildID) + "/en-us/card-gallery.json"
 }
 
 func responseSummary(body []byte) string {

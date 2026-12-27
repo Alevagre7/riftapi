@@ -59,8 +59,27 @@ func ParsePage(html []byte) (*Page, error) {
 	if err := json.Unmarshal(match[1], &outer); err != nil {
 		return nil, fmt.Errorf("decoding __NEXT_DATA__ JSON: %w", err)
 	}
+	return parseBlades(outer.BuildID, outer.Props.PageProps.Page.Blades)
+}
 
-	blades := outer.Props.PageProps.Page.Blades
+// ParseNextData decodes the JSON payload returned by
+// /_next/data/{buildID}/en-us/card-gallery.json and locates the gallery blade
+// using the same rules as ParsePage.
+func ParseNextData(data []byte, buildID string) (*Page, error) {
+	var outer struct {
+		PageProps struct {
+			Page struct {
+				Blades []json.RawMessage `json:"blades"`
+			} `json:"page"`
+		} `json:"pageProps"`
+	}
+	if err := json.Unmarshal(data, &outer); err != nil {
+		return nil, fmt.Errorf("decoding _next/data JSON: %w", err)
+	}
+	return parseBlades(buildID, outer.PageProps.Page.Blades)
+}
+
+func parseBlades(buildID string, blades []json.RawMessage) (*Page, error) {
 	if len(blades) == 0 {
 		return nil, fmt.Errorf("gallery page contains no blades")
 	}
@@ -93,7 +112,7 @@ func ParsePage(html []byte) (*Page, error) {
 	}
 
 	page := &Page{
-		BuildID:           outer.BuildID,
+		BuildID:           buildID,
 		CardJSONs:         matched.Cards.Items,
 		CollectorMaxBySet: make(map[string]int),
 	}

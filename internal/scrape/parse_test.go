@@ -130,11 +130,35 @@ func TestParsePage_ScriptTagInCardField(t *testing.T) {
 	}
 }
 
+func TestParseNextData_Valid(t *testing.T) {
+	body := []byte(`{"pageProps":{"page":{"blades":[{"type":"header"},{"sets":{"items":[{"id":"OGN","collectorNumberMax":298}]},"cards":{"items":[{"id":"ogn-011-298","name":"Abandon"}]}}]}}}`)
+	page, err := scrape.ParseNextData(body, "build-xyz")
+	if err != nil {
+		t.Fatalf("ParseNextData: %v", err)
+	}
+	if page.BuildID != "build-xyz" {
+		t.Errorf("BuildID = %q, want build-xyz", page.BuildID)
+	}
+	if len(page.CardJSONs) != 1 {
+		t.Fatalf("len(CardJSONs) = %d, want 1", len(page.CardJSONs))
+	}
+	if got := page.CollectorMaxBySet["OGN"]; got != 298 {
+		t.Errorf("CollectorMaxBySet[OGN] = %d, want 298", got)
+	}
+}
+
 func TestClient_URL(t *testing.T) {
 	t.Parallel()
 	client := scrape.NewClient(scrape.ClientConfig{BaseURL: "https://example.com"})
 	want := "https://example.com/en-us/card-gallery/"
 	if got := client.URL(); got != want {
 		t.Errorf("URL() = %q, want %q", got, want)
+	}
+	wantNext := "https://example.com/_next/data/abc-123/en-us/card-gallery.json"
+	if got := client.NextDataURL("abc-123"); got != wantNext {
+		t.Errorf("NextDataURL() = %q, want %q", got, wantNext)
+	}
+	if got := client.NextDataURL("   "); got != "" {
+		t.Errorf("NextDataURL(blank) = %q, want empty", got)
 	}
 }
