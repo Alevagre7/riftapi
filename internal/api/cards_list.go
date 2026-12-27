@@ -110,28 +110,33 @@ func parseListOptions(r *http.Request) (store.ListCardsOptions, error) {
 	if err != nil {
 		return store.ListCardsOptions{}, err
 	}
+	firstSeenSince, err := parseOptionalTimePtr(q.Get("first_seen_since"), "first_seen_since")
+	if err != nil {
+		return store.ListCardsOptions{}, err
+	}
 	updatedSince, err := parseOptionalTimePtr(q.Get("updated_since"), "updated_since")
 	if err != nil {
 		return store.ListCardsOptions{}, err
 	}
 
 	return store.ListCardsOptions{
-		SetID:        strings.TrimSpace(q.Get("set_id")),
-		Type:         strings.TrimSpace(q.Get("type")),
-		Rarity:       strings.TrimSpace(q.Get("rarity")),
-		Domain:       strings.TrimSpace(q.Get("domain")),
-		Tag:          strings.TrimSpace(q.Get("tag")),
-		Energy:       energy,
-		Might:        might,
-		Power:        power,
-		AlternateArt: altArt,
-		Overnumbered: overnumbered,
-		Signature:    signature,
-		UpdatedSince: updatedSince,
-		Sort:         sort,
-		Dir:          dir,
-		Page:         page,
-		Size:         size,
+		SetID:          strings.TrimSpace(q.Get("set_id")),
+		Type:           strings.TrimSpace(q.Get("type")),
+		Rarity:         strings.TrimSpace(q.Get("rarity")),
+		Domain:         strings.TrimSpace(q.Get("domain")),
+		Tag:            strings.TrimSpace(q.Get("tag")),
+		Energy:         energy,
+		Might:          might,
+		Power:          power,
+		AlternateArt:   altArt,
+		Overnumbered:   overnumbered,
+		Signature:      signature,
+		FirstSeenSince: firstSeenSince,
+		UpdatedSince:   updatedSince,
+		Sort:           sort,
+		Dir:            dir,
+		Page:           page,
+		Size:           size,
 	}, nil
 }
 

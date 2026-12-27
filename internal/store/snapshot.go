@@ -72,10 +72,7 @@ const cardUpsertSQL = `
 		name             = excluded.name,
 		clean_name       = excluded.clean_name,
 		payload          = excluded.payload,
-		first_seen_at    = CASE
-			WHEN ? = 1 THEN COALESCE(cards.first_seen_at, excluded.first_seen_at)
-			ELSE cards.first_seen_at
-		END,
+		first_seen_at    = cards.first_seen_at,
 		updated_at       = CASE
 			WHEN ? = 1 THEN excluded.updated_at
 			ELSE cards.updated_at
@@ -90,12 +87,12 @@ const setUpsertSQL = `
 		payload    = excluded.payload
 `
 
-func execCardUpsert(ctx context.Context, execer sqlExecer, row CardRow, nowUTC string, modified bool) (sql.Result, error) {
+func execCardUpsert(ctx context.Context, execer sqlExecer, row CardRow, firstSeen sql.NullString, nowUTC string, modified bool) (sql.Result, error) {
 	changedFlag := 0
 	if modified {
 		changedFlag = 1
 	}
-	args := append(cardArgs(row), nowUTC, nowUTC, changedFlag, changedFlag)
+	args := append(cardArgs(row), firstSeen, nowUTC, changedFlag)
 	return execer.ExecContext(ctx, cardUpsertSQL, args...)
 }
 
@@ -145,10 +142,34 @@ func computeCardDiff(ctx context.Context, tx *sql.Tx, rows []CardRow) (SnapshotD
 	return diff, nil
 }
 
+func loadSeenHistory(ctx context.Context, tx *sql.Tx) (map[string]sql.NullString, error) {
+	history := make(map[string]sql.NullString)
+	qrows, err := tx.QueryContext(ctx, `SELECT riftbound_id, first_seen_at FROM card_seen_history`)
+	if err != nil {
+		return nil, fmt.Errorf("read card_seen_history: %w", err)
+	}
+	for qrows.Next() {
+		var id string
+		var firstSeen sql.NullString
+		if err := qrows.Scan(&id, &firstSeen); err != nil {
+			_ = qrows.Close()
+			return nil, fmt.Errorf("scan card_seen_history: %w", err)
+		}
+		history[strings.ToLower(strings.TrimSpace(id))] = firstSeen
+	}
+	if err := closeRows(qrows); err != nil {
+		return nil, fmt.Errorf("close card_seen_history cursor: %w", err)
+	}
+	return history, nil
+}
+
 // replaceCards writes the deduplicated card rows and removes rows from older
 // snapshots using a temp table so large catalogs never hit SQLite's bind
-// parameter limit. Must be called inside a transaction.
-func replaceCards(ctx context.Context, execer sqlExecer, rows []CardRow, updatedIDs map[string]struct{}, nowUTC string) error {
+// parameter limit. card_seen_history retains every Riftbound ID ever published
+// so temporarily missing cards restore their original first_seen_at when they
+// return instead of reappearing as newly spoiled. Must be called inside a
+// transaction.
+func replaceCards(ctx context.Context, execer sqlExecer, rows []CardRow, updatedIDs map[string]struct{}, seenHistory map[string]sql.NullString, nowUTC string) error {
 	if _, err := execer.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS _snapshot_card_ids (riftbound_id TEXT PRIMARY KEY)`); err != nil {
 		return fmt.Errorf("create temp card ids table: %w", err)
 	}
@@ -156,8 +177,21 @@ func replaceCards(ctx context.Context, execer sqlExecer, rows []CardRow, updated
 		return fmt.Errorf("clear temp card ids table: %w", err)
 	}
 	for _, row := range rows {
+		normID := strings.ToLower(strings.TrimSpace(row.RiftboundID))
+		firstSeen, previouslySeen := seenHistory[normID]
+		if !previouslySeen {
+			firstSeen = sql.NullString{String: nowUTC, Valid: true}
+			if _, err := execer.ExecContext(
+				ctx,
+				`INSERT INTO card_seen_history (riftbound_id, first_seen_at) VALUES (?, ?)`,
+				row.RiftboundID, nowUTC,
+			); err != nil {
+				return fmt.Errorf("record card_seen_history %s: %w", row.RiftboundID, err)
+			}
+			seenHistory[normID] = firstSeen
+		}
 		_, modified := updatedIDs[row.RiftboundID]
-		if _, err := execCardUpsert(ctx, execer, row, nowUTC, modified); err != nil {
+		if _, err := execCardUpsert(ctx, execer, row, firstSeen, nowUTC, modified); err != nil {
 			return fmt.Errorf("upsert card %s: %w", row.RiftboundID, err)
 		}
 		if _, err := execer.ExecContext(ctx, `INSERT INTO _snapshot_card_ids (riftbound_id) VALUES (?)`, row.RiftboundID); err != nil {
@@ -247,11 +281,15 @@ func (s *Store) SyncSnapshot(ctx context.Context, cards []*domain.Card, sets []*
 	if err != nil {
 		return SnapshotDiff{}, err
 	}
+	seenHistory, err := loadSeenHistory(ctx, tx)
+	if err != nil {
+		return SnapshotDiff{}, err
+	}
 	updatedIDs := make(map[string]struct{}, len(diff.Updated))
 	for _, id := range diff.Updated {
 		updatedIDs[id] = struct{}{}
 	}
-	if err := replaceCards(ctx, tx, cardRows, updatedIDs, nowUTC); err != nil {
+	if err := replaceCards(ctx, tx, cardRows, updatedIDs, seenHistory, nowUTC); err != nil {
 		return SnapshotDiff{}, fmt.Errorf("replace cards: %w", err)
 	}
 	if err := replaceSets(ctx, tx, setRows); err != nil {

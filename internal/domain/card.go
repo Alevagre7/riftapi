@@ -73,11 +73,12 @@ type Media struct {
 	AccessibilityText *string `json:"accessibility_text"`
 }
 
-// Metadata is the inferred/derived/cleaned fields. `UpdatedOn` is the
-// only field that's nullable in a meaningful way — it is null when the
-// upstream doesn't provide it (always, for gallery-sourced cards).
+// Metadata is the inferred/derived/cleaned fields. `FirstSeenOn` and
+// `UpdatedOn` are derived at read time by the store from `cards.first_seen_at`
+// and `cards.updated_at` — they are nil in the upstream gallery payload.
 type Metadata struct {
 	CleanName    string  `json:"clean_name"`
+	FirstSeenOn  *string `json:"first_seen_on"`
 	UpdatedOn    *string `json:"updated_on"`
 	AlternateArt bool    `json:"alternate_art"`
 	Overnumbered bool    `json:"overnumbered"`

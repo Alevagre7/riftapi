@@ -13,12 +13,17 @@ import (
 )
 
 const (
-	// cardSelectCols projects cards.updated_at into $.metadata.updated_on at
-	// read time without mutating the stored payload bytes.
+	// cardSelectCols projects cards.updated_at into $.metadata.updated_on and
+	// cards.first_seen_at into $.metadata.first_seen_on at read time without
+	// mutating the stored payload bytes.
 	cardSelectCols = `riftbound_id, public_code, set_id, collector_number, name, clean_name, ` +
-		`CASE WHEN updated_at IS NOT NULL THEN json_set(payload, '$.metadata.updated_on', updated_at) ELSE payload END`
+		`CASE WHEN updated_at IS NOT NULL OR first_seen_at IS NOT NULL ` +
+		`THEN json_set(payload, '$.metadata.updated_on', updated_at, '$.metadata.first_seen_on', first_seen_at) ` +
+		`ELSE payload END`
 	cardSelectColsAliased = `c.riftbound_id, c.public_code, c.set_id, c.collector_number, c.name, c.clean_name, ` +
-		`CASE WHEN c.updated_at IS NOT NULL THEN json_set(c.payload, '$.metadata.updated_on', c.updated_at) ELSE c.payload END`
+		`CASE WHEN c.updated_at IS NOT NULL OR c.first_seen_at IS NOT NULL ` +
+		`THEN json_set(c.payload, '$.metadata.updated_on', c.updated_at, '$.metadata.first_seen_on', c.first_seen_at) ` +
+		`ELSE c.payload END`
 )
 
 // CardRow is the database-level representation of a Card. The full
@@ -199,14 +204,15 @@ type ListCardsOptions struct {
 	Energy       *int
 	Might        *int
 	Power        *int
-	AlternateArt *bool
-	Overnumbered *bool
-	Signature    *bool
-	UpdatedSince *time.Time
-	Sort         string
-	Dir          int
-	Page         int
-	Size         int
+	AlternateArt   *bool
+	Overnumbered   *bool
+	Signature      *bool
+	FirstSeenSince *time.Time
+	UpdatedSince   *time.Time
+	Sort           string
+	Dir            int
+	Page           int
+	Size           int
 }
 
 // ListCards returns cards matching the supplied filters, sorted and paginated.
@@ -286,6 +292,10 @@ func (s *Store) queryCards(ctx context.Context, opts ListCardsOptions, ftsQuery 
 		where = append(where, "json_extract(c.payload, '$.metadata.signature') = ?")
 		args = append(args, boolToSQLiteInt(*opts.Signature))
 	}
+	if opts.FirstSeenSince != nil {
+		where = append(where, "c.first_seen_at IS NOT NULL AND c.first_seen_at >= ?")
+		args = append(args, opts.FirstSeenSince.UTC().Format(time.RFC3339))
+	}
 	if opts.UpdatedSince != nil {
 		where = append(where, "c.updated_at IS NOT NULL AND c.updated_at >= ?")
 		args = append(args, opts.UpdatedSince.UTC().Format(time.RFC3339))
@@ -304,7 +314,7 @@ func (s *Store) queryCards(ctx context.Context, opts ListCardsOptions, ftsQuery 
 
 	_, size, offset := NormalizePagination(opts.Page, opts.Size)
 
-	orderBy := orderClauseFor(opts.Sort, opts.Dir, ftsQuery != "", opts.UpdatedSince != nil)
+	orderBy := orderClauseFor(opts.Sort, opts.Dir, ftsQuery != "", opts.FirstSeenSince != nil, opts.UpdatedSince != nil)
 	query := "SELECT " + cardSelectColsAliased + " " +
 		fromClause + whereClause + " ORDER BY " + orderBy + " LIMIT ? OFFSET ?"
 	args = append(args, size, offset)
@@ -326,7 +336,7 @@ func boolToSQLiteInt(b bool) int {
 	return 0
 }
 
-func orderClauseFor(sortField string, dir int, hasFTS, hasUpdatedSince bool) string {
+func orderClauseFor(sortField string, dir int, hasFTS, hasFirstSeenSince, hasUpdatedSince bool) string {
 	direction := "ASC"
 	if dir == -1 {
 		direction = "DESC"
@@ -346,6 +356,9 @@ func orderClauseFor(sortField string, dir int, hasFTS, hasUpdatedSince bool) str
 				return "bm25(cards_fts, 0.0, 10.0, 8.0, 1.0) DESC, c.name DESC, c.riftbound_id DESC"
 			}
 			return "bm25(cards_fts, 0.0, 10.0, 8.0, 1.0) ASC, c.name ASC, c.riftbound_id ASC"
+		}
+		if hasFirstSeenSince {
+			return "c.first_seen_at DESC, c.name ASC, c.riftbound_id ASC"
 		}
 		if hasUpdatedSince {
 			return "c.updated_at DESC, c.name ASC, c.riftbound_id ASC"

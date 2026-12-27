@@ -627,3 +627,78 @@ func TestCards_UpdatedSinceAndMetadataUpdatedOnProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestCards_FirstSeenSinceAndMetadataFirstSeenOnProjection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "first-seen-since.db")
+	st := storetest.OpenStore(t, path)
+
+	c1 := storetest.SampleCard("ogn-001", "Zebra", "OGN", 1)
+	c2 := storetest.SampleCard("ogn-002", "Alpha", "OGN", 2)
+	c3 := storetest.SampleCard("unl-001", "Middle", "UNL", 1)
+	c4 := storetest.SampleCard("ven-001", "Baseline", "VEN", 1)
+	storetest.SeedSnapshot(t, st, []*domain.Card{c1, c2, c3, c4}, []*domain.Set{
+		storetest.SampleSet("OGN", "Origins", 2),
+		storetest.SampleSet("UNL", "Unleashed", 1),
+		storetest.SampleSet("VEN", "Vendetta", 1),
+	}, "b1")
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	for id, ts := range map[string]any{
+		"ogn-001": "2026-06-01T12:00:00Z",
+		"ogn-002": "2026-06-03T10:00:00Z",
+		"unl-001": "2026-06-02T08:00:00Z",
+		"ven-001": nil, // baseline pre-005 card (edited later, never first-seen recently)
+	} {
+		if _, err := db.Exec(`UPDATE cards SET first_seen_at = ?, updated_at = '2026-06-05T00:00:00Z' WHERE riftbound_id = ?`, ts, id); err != nil {
+			t.Fatalf("set timestamps for %s: %v", id, err)
+		}
+	}
+
+	srv := newTestServer(t, st, 1)
+
+	if r := do(t, srv, "/cards?first_seen_since=not-a-date"); r.Code != http.StatusBadRequest {
+		t.Fatalf("invalid first_seen_since status = %d, want 400", r.Code)
+	}
+
+	rr := do(t, srv, "/cards?first_seen_since=2026-06-01")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	var env struct {
+		Total int           `json:"total"`
+		Items []domain.Card `json:"items"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if env.Total != 3 {
+		t.Fatalf("total = %d, want 3 (baseline ven-001 excluded even though updated_at is recent)", env.Total)
+	}
+	gotIDs := []string{env.Items[0].RiftboundID, env.Items[1].RiftboundID, env.Items[2].RiftboundID}
+	wantIDs := []string{"ogn-002", "unl-001", "ogn-001"}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("first_seen_since default order = %v, want %v", gotIDs, wantIDs)
+	}
+	if env.Items[0].Metadata.FirstSeenOn == nil || *env.Items[0].Metadata.FirstSeenOn != "2026-06-03T10:00:00Z" {
+		t.Fatalf("projected first_seen_on = %v, want 2026-06-03T10:00:00Z", env.Items[0].Metadata.FirstSeenOn)
+	}
+	if env.Items[0].Metadata.UpdatedOn == nil || *env.Items[0].Metadata.UpdatedOn != "2026-06-05T00:00:00Z" {
+		t.Fatalf("projected updated_on = %v, want 2026-06-05T00:00:00Z", env.Items[0].Metadata.UpdatedOn)
+	}
+
+	// Single-card lookup projects first_seen_on=nil for baseline card even when updated_on is set.
+	var baseline domain.Card
+	if err := json.NewDecoder(do(t, srv, "/cards/ven-001").Body).Decode(&baseline); err != nil {
+		t.Fatalf("decode /cards/ven-001: %v", err)
+	}
+	if baseline.Metadata.FirstSeenOn != nil {
+		t.Errorf("baseline first_seen_on = %q, want nil", *baseline.Metadata.FirstSeenOn)
+	}
+	if baseline.Metadata.UpdatedOn == nil || *baseline.Metadata.UpdatedOn != "2026-06-05T00:00:00Z" {
+		t.Errorf("baseline updated_on = %v, want 2026-06-05T00:00:00Z", baseline.Metadata.UpdatedOn)
+	}
+}

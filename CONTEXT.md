@@ -47,5 +47,6 @@ _Avoid_: "Refresh" (the codebase and operational vocabulary use "sync"), "Snapsh
 | Card fields (name, type, rarity, text, image) | `playriftbound.com/en-us/card-gallery/` `__NEXT_DATA__` | Scraper is sole source |
 | `tcgplayer_id` | not stored | Missing from gallery; left null |
 | `text.flavour` | not stored | Not separated from rules text in gallery |
-| `metadata.updated_on` | derived by `riftapi` | Projected at read time from `cards.updated_at` (canonical UTC RFC3339); set when a Card is first added or modified by a Sync Attempt, left `null` for pre-004 unchanged rows |
+| `metadata.first_seen_on` | derived by `riftapi` | Projected at read time from `cards.first_seen_at` (canonical UTC RFC3339); set only when a Riftbound ID is first ever recorded in `card_seen_history`, preserved across edits and transient removals, left `null` for pre-005 baseline rows |
+| `metadata.updated_on` | derived by `riftapi` | Projected at read time from `cards.updated_at` (canonical UTC RFC3339); set when a Card is added or modified by a Sync Attempt, left `null` for unchanged pre-005 baseline rows |
 | Set release date | not stored | Not provided by gallery |

@@ -53,15 +53,15 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(1) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if n != 4 {
-		t.Errorf("expected exactly 4 applied migrations, got %d", n)
+	if n != 5 {
+		t.Errorf("expected exactly 5 applied migrations, got %d", n)
 	}
 }
 
 func TestMigrate_CreatesAllTables(t *testing.T) {
 	_, path := storetest.NewStore(t)
 	db := openRawDB(t, path)
-	required := []string{"cards", "cards_fts", "sets", "sync_state", "schema_migrations"}
+	required := []string{"cards", "cards_fts", "card_seen_history", "sets", "sync_state", "schema_migrations"}
 	for _, tbl := range required {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&n); err != nil {
@@ -604,14 +604,15 @@ func TestStore_SyncSnapshot_TracksCardTimestampsWithoutMutatingPayload(t *testin
 		t.Fatalf("seed c3 timestamps: %v", err)
 	}
 
-	// Third sync: c1 modified (was NULL -> both set), c2 modified (first_seen preserved, updated bumped), c3 unchanged.
+	// Third sync: c1 modified (was NULL baseline -> first_seen stays NULL, updated bumped),
+	// c2 modified (first_seen preserved, updated bumped), c3 unchanged.
 	c1Mod := storetest.SampleCard("ogn-001", "Alpha Revised", "OGN", 1)
 	c2Mod := storetest.SampleCard("ogn-002", "Beta Revised", "OGN", 2)
 	storetest.SeedSnapshot(t, s, []*domain.Card{c1Mod, c2Mod, c3}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 3)}, "b3")
 
 	fs1, ua1 = readTimestamps("ogn-001")
-	if !fs1.Valid || !ua1.Valid || fs1.String != ua1.String {
-		t.Fatalf("modified pre-004 card timestamps = (%+v, %+v), want both set to now", fs1, ua1)
+	if fs1.Valid || !ua1.Valid {
+		t.Fatalf("modified baseline card timestamps = (%+v, %+v), want NULL first_seen and non-null updated", fs1, ua1)
 	}
 	fs2, ua2 = readTimestamps("ogn-002")
 	if fs2.String != "2026-01-01T00:00:00Z" || ua2.String == "2026-01-02T00:00:00Z" || !ua2.Valid {
@@ -629,7 +630,19 @@ func TestStore_SyncSnapshot_TracksCardTimestampsWithoutMutatingPayload(t *testin
 		}
 	}
 
-	// Read projection injects updated_at into metadata.updated_on.
+	// Read projection injects updated_at into metadata.updated_on and first_seen_at into metadata.first_seen_on.
+	gotC1, err := s.GetCardByRiftboundID(ctx, "ogn-001")
+	if err != nil {
+		t.Fatalf("GetCardByRiftboundID(ogn-001): %v", err)
+	}
+	var decodedC1 domain.Card
+	if err := json.Unmarshal(gotC1.Payload, &decodedC1); err != nil {
+		t.Fatalf("unmarshal projected c1: %v", err)
+	}
+	if decodedC1.Metadata.FirstSeenOn != nil || decodedC1.Metadata.UpdatedOn == nil || *decodedC1.Metadata.UpdatedOn != ua1.String {
+		t.Fatalf("projected c1 = (first_seen=%v, updated=%v), want (nil, %q)", decodedC1.Metadata.FirstSeenOn, decodedC1.Metadata.UpdatedOn, ua1.String)
+	}
+
 	gotC2, err := s.GetCardByRiftboundID(ctx, "ogn-002")
 	if err != nil {
 		t.Fatalf("GetCardByRiftboundID(ogn-002): %v", err)
@@ -640,6 +653,9 @@ func TestStore_SyncSnapshot_TracksCardTimestampsWithoutMutatingPayload(t *testin
 	}
 	if decoded.Metadata.UpdatedOn == nil || *decoded.Metadata.UpdatedOn != ua2.String {
 		t.Fatalf("projected c2 updated_on = %v, want %q", decoded.Metadata.UpdatedOn, ua2.String)
+	}
+	if decoded.Metadata.FirstSeenOn == nil || *decoded.Metadata.FirstSeenOn != fs2.String {
+		t.Fatalf("projected c2 first_seen_on = %v, want %q", decoded.Metadata.FirstSeenOn, fs2.String)
 	}
 
 	// UpdatedSince defaults to updated_at DESC, name ASC.
@@ -654,6 +670,159 @@ func TestStore_SyncSnapshot_TracksCardTimestampsWithoutMutatingPayload(t *testin
 	wantOrder := []string{"Alpha Revised", "Beta Revised", "Gamma"}
 	if got := names(rows); !slices.Equal(got, wantOrder) {
 		t.Fatalf("updated_since default order = %v, want %v", got, wantOrder)
+	}
+
+	// FirstSeenSince excludes NULL baseline rows (c1) and older cards (c2).
+	fsRows, fsTotal, err := s.ListCards(ctx, store.ListCardsOptions{FirstSeenSince: &since})
+	if err != nil {
+		t.Fatalf("ListCards(FirstSeenSince): %v", err)
+	}
+	if fsTotal != 1 || len(fsRows) != 1 || fsRows[0].RiftboundID != "ogn-003" {
+		t.Fatalf("FirstSeenSince = (%d, %v), want [ogn-003]", fsTotal, names(fsRows))
+	}
+}
+
+func TestStore_SyncSnapshot_CardSeenHistoryPreservesFirstSeenAcrossDeleteAndReadd(t *testing.T) {
+	ctx := context.Background()
+	s, path := storetest.NewStore(t)
+	db := openRawDB(t, path)
+
+	c1 := storetest.SampleCard("sfd-054", "Jax", "SFD", 54)
+	c2 := storetest.SampleCard("sfd-119a", "Jax", "SFD", 119)
+	c3 := storetest.SampleCard("sfd-001", "Anchor", "SFD", 1)
+	set := []*domain.Set{storetest.SampleSet("SFD", "Spiritforged", 3)}
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2, c3}, set, "b1")
+
+	// Pin c1 as a historical first_seen card and c2 as a pre-005 NULL baseline card.
+	if _, err := db.Exec(`UPDATE cards SET first_seen_at = '2026-01-10T00:00:00Z' WHERE riftbound_id = 'sfd-054'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE card_seen_history SET first_seen_at = '2026-01-10T00:00:00Z' WHERE riftbound_id = 'sfd-054'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE cards SET first_seen_at = NULL WHERE riftbound_id = 'sfd-119a'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE card_seen_history SET first_seen_at = NULL WHERE riftbound_id = 'sfd-119a'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sync 2: transient upstream drop removes both Jax cards.
+	storetest.SeedSnapshot(t, s, []*domain.Card{c3}, []*domain.Set{storetest.SampleSet("SFD", "Spiritforged", 1)}, "b2")
+
+	// Sync 3: both Jax cards return alongside one genuinely new spoiler card.
+	c4 := storetest.SampleCard("sfd-222", "New Spoiler", "SFD", 222)
+	storetest.SeedSnapshot(t, s, []*domain.Card{c1, c2, c3, c4}, []*domain.Set{storetest.SampleSet("SFD", "Spiritforged", 4)}, "b3")
+
+	var fs1, fs2, fs4 sql.NullString
+	if err := db.QueryRow(`SELECT first_seen_at FROM cards WHERE riftbound_id = 'sfd-054'`).Scan(&fs1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT first_seen_at FROM cards WHERE riftbound_id = 'sfd-119a'`).Scan(&fs2); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT first_seen_at FROM cards WHERE riftbound_id = 'sfd-222'`).Scan(&fs4); err != nil {
+		t.Fatal(err)
+	}
+	if !fs1.Valid || fs1.String != "2026-01-10T00:00:00Z" {
+		t.Fatalf("re-added historical card first_seen_at = %+v, want 2026-01-10T00:00:00Z", fs1)
+	}
+	if fs2.Valid {
+		t.Fatalf("re-added baseline card first_seen_at = %+v, want NULL", fs2)
+	}
+	if !fs4.Valid {
+		t.Fatalf("genuinely new card first_seen_at = %+v, want non-null", fs4)
+	}
+
+	// Pin c3 earlier so FirstSeenSince returns only c4 (not re-added c1 or c2).
+	if _, err := db.Exec(`UPDATE cards SET first_seen_at = '2026-01-01T00:00:00Z' WHERE riftbound_id = 'sfd-001'`); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	rows, total, err := s.ListCards(ctx, store.ListCardsOptions{FirstSeenSince: &since})
+	if err != nil {
+		t.Fatalf("ListCards(FirstSeenSince): %v", err)
+	}
+	if total != 1 || len(rows) != 1 || rows[0].RiftboundID != "sfd-222" {
+		t.Fatalf("FirstSeenSince after delete/re-add = (%d, %v), want only [sfd-222]", total, names(rows))
+	}
+}
+
+func TestMigrate_005ResetsPollutedTimestampsAndSeedsSeenHistory(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "pre-005.db")
+	db := openRawDB(t, path)
+	if _, err := db.Exec(`
+		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);
+		INSERT INTO schema_migrations(version) VALUES ('001'), ('002'), ('003'), ('004');
+		CREATE TABLE cards (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			riftbound_id TEXT UNIQUE NOT NULL,
+			public_code TEXT,
+			set_id TEXT NOT NULL,
+			collector_number INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			clean_name TEXT NOT NULL DEFAULT '',
+			payload JSON NOT NULL,
+			first_seen_at TEXT,
+			updated_at TEXT
+		);
+		CREATE VIRTUAL TABLE cards_fts USING fts5(riftbound_id UNINDEXED, name, clean_name, plain_text);
+		CREATE TABLE sets (set_id TEXT PRIMARY KEY, card_count INTEGER NOT NULL, payload JSON NOT NULL);
+		CREATE TABLE sync_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			published_at TEXT,
+			published_card_count INTEGER,
+			published_build_id TEXT,
+			last_attempt_at TEXT,
+			last_attempt_status TEXT,
+			last_attempt_error TEXT
+		);
+		INSERT INTO sync_state(id) VALUES (1);
+	`); err != nil {
+		t.Fatalf("seed pre-005 DB: %v", err)
+	}
+	c := storetest.SampleCard("sfd-054", "Jax", "SFD", 54)
+	payload, _ := json.Marshal(c)
+	if _, err := db.Exec(
+		`INSERT INTO cards (riftbound_id, set_id, collector_number, name, clean_name, payload, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.RiftboundID, c.Set.SetID, c.CollectorNumber, c.Name, c.Metadata.CleanName, payload, "2026-12-27T11:08:25Z", "2026-12-27T11:08:25Z",
+	); err != nil {
+		t.Fatalf("insert polluted pre-005 card: %v", err)
+	}
+	_ = db.Close()
+
+	st := storetest.OpenStore(t, path)
+	raw := openRawDB(t, path)
+	var firstSeen, updatedAt sql.NullString
+	if err := raw.QueryRow(`SELECT first_seen_at, updated_at FROM cards WHERE riftbound_id = 'sfd-054'`).Scan(&firstSeen, &updatedAt); err != nil {
+		t.Fatalf("read migrated card: %v", err)
+	}
+	if firstSeen.Valid || updatedAt.Valid {
+		t.Fatalf("migrated timestamps = (%+v, %+v), want both NULL", firstSeen, updatedAt)
+	}
+
+	var histCount int
+	var histFirstSeen sql.NullString
+	if err := raw.QueryRow(`SELECT COUNT(1), MAX(first_seen_at) FROM card_seen_history WHERE riftbound_id = 'sfd-054'`).Scan(&histCount, &histFirstSeen); err != nil {
+		t.Fatalf("read card_seen_history: %v", err)
+	}
+	if histCount != 1 || histFirstSeen.Valid {
+		t.Fatalf("card_seen_history = (count=%d, first_seen=%+v), want (1, NULL)", histCount, histFirstSeen)
+	}
+
+	// Even if sfd-054 is edited or temporarily removed and re-added, first_seen_at stays NULL.
+	other := storetest.SampleCard("ogn-001", "Abandon", "OGN", 1)
+	storetest.SeedSnapshot(t, st, []*domain.Card{other}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 1)}, "b1")
+	storetest.SeedSnapshot(t, st, []*domain.Card{other, c}, []*domain.Set{storetest.SampleSet("OGN", "Origins", 1), storetest.SampleSet("SFD", "Spiritforged", 1)}, "b2")
+
+	since := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	rows, total, err := st.ListCards(ctx, store.ListCardsOptions{FirstSeenSince: &since})
+	if err != nil {
+		t.Fatalf("ListCards(FirstSeenSince): %v", err)
+	}
+	if total != 1 || len(rows) != 1 || rows[0].RiftboundID != "ogn-001" {
+		t.Fatalf("FirstSeenSince after migration = (%d, %v), want only [ogn-001]", total, names(rows))
 	}
 }
 
