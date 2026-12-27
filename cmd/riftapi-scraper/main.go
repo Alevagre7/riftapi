@@ -111,9 +111,21 @@ func buildSyncer(st *store.Store, cfg *config.Config, logger *slog.Logger) *scra
 		BotToken:    cfg.TelegramBotToken,
 		AdminChatID: cfg.TelegramAdminChatID,
 	})
+	var overlay scrape.OverlaySource
+	if cfg.PiltoverEnabled {
+		overlay = scrape.NewPiltoverClient(scrape.PiltoverClientConfig{
+			BaseURL:    cfg.PiltoverBaseURL,
+			UserAgent:  cfg.ScrapeUserAgent,
+			Timeout:    cfg.ScrapeTimeout,
+			MaxRetries: cfg.ScrapeMaxRetries,
+			MaxPages:   cfg.PiltoverMaxPages,
+			PageDelay:  cfg.PiltoverPageDelay,
+		})
+	}
 	return &scrape.Syncer{
 		Store:    st,
 		Client:   client,
+		Overlay:  overlay,
 		Alert:    alert,
 		Logger:   logger,
 		MinCount: cfg.SyncMinCardCount,

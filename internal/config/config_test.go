@@ -38,8 +38,23 @@ func TestLoad_UsesSafeDefaults(t *testing.T) {
 	if cfg.APIPort != 8080 || cfg.ScrapeMaxRetries != 2 || cfg.SyncMinCardCount != 1100 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
+	if cfg.PiltoverEnabled || cfg.PiltoverBaseURL != "https://piltoverarchive.com" || cfg.PiltoverMaxPages != 25 {
+		t.Fatalf("unexpected piltover defaults: %+v", cfg)
+	}
 	if len(cfg.SyncRequiredIDs) != 4 {
 		t.Fatalf("SyncRequiredIDs = %v, want four defaults", cfg.SyncRequiredIDs)
+	}
+}
+
+func TestLoad_PiltoverConfigValidation(t *testing.T) {
+	t.Setenv("RIFTAPI_PILTOVER_ENABLED", "true")
+	t.Setenv("RIFTAPI_PILTOVER_MAX_PAGES", "0")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "piltover max pages") {
+		t.Fatalf("Validate = %v, want piltover max pages error", err)
 	}
 }
 

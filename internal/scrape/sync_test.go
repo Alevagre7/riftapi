@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -537,5 +538,229 @@ func TestSyncer_Run_NoopSenderAndFetchError(t *testing.T) {
 	}
 	if len(alert.messages()) != 1 {
 		t.Fatalf("alerts = %d, want 1", len(alert.messages()))
+	}
+}
+
+type stubOverlay struct {
+	cards []*domain.Card
+	err   error
+}
+
+func (s *stubOverlay) FetchCards(_ context.Context) ([]*domain.Card, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.cards, nil
+}
+
+func TestSyncer_Run_OverlayMergesMissingCardsWithOfficialPrecedence(t *testing.T) {
+	upstream := upstreamFromFixture(t, loadSampleFixture(t))
+	st, _ := storetest.NewStore(t)
+	alert := &recordingSender{}
+
+	officialDup := storetest.SampleCard("ogn-011", "Shadowed Official Name", "OGN", 11)
+	officialDup.Metadata.Source = scrape.PiltoverSourceName
+	spoiler := storetest.SampleCard("lgc-223", "Lux, Light of Demacia", "LGC", 223)
+	spoiler.Metadata.Source = scrape.PiltoverSourceName
+	missingPromo := storetest.SampleCard("ven-041a", "Riven, Shattered", "VEN", 41)
+	missingPromo.Metadata.Source = scrape.PiltoverSourceName
+	spoilerDup := storetest.SampleCard("LGC-223", "Lux Duplicate", "LGC", 223)
+	spoilerDup.Metadata.Source = scrape.PiltoverSourceName
+
+	syn := &scrape.Syncer{
+		Store:   st,
+		Client:  scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test"}),
+		Overlay: &stubOverlay{cards: []*domain.Card{officialDup, spoiler, missingPromo, spoilerDup}},
+		Alert:   alert,
+	}
+	if err := syn.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Official fixture has 8 cards + 2 new overlay cards (lgc-223, ven-041a) = 10.
+	count, err := st.CountCards(context.Background())
+	if err != nil || count != 10 {
+		t.Fatalf("CountCards = (%d, %v), want 10", count, err)
+	}
+
+	// Official card must win over overlay duplicate and have no overlay source tag.
+	officialRow, err := st.GetCardByRiftboundID(context.Background(), "ogn-011")
+	if err != nil {
+		t.Fatalf("GetCardByRiftboundID(ogn-011): %v", err)
+	}
+	if officialRow.Name != "Abandon" {
+		t.Fatalf("ogn-011 Name = %q, want official 'Abandon'", officialRow.Name)
+	}
+	var officialCard domain.Card
+	if err := json.Unmarshal(officialRow.Payload, &officialCard); err != nil {
+		t.Fatalf("unmarshal ogn-011: %v", err)
+	}
+	if officialCard.Metadata.Source != "" {
+		t.Fatalf("official card Metadata.Source = %q, want empty", officialCard.Metadata.Source)
+	}
+
+	// Overlay spoiler card is stored with source metadata and first_seen_on.
+	spoilerRow, err := st.GetCardByRiftboundID(context.Background(), "lgc-223")
+	if err != nil {
+		t.Fatalf("GetCardByRiftboundID(lgc-223): %v", err)
+	}
+	var spoilerCard domain.Card
+	if err := json.Unmarshal(spoilerRow.Payload, &spoilerCard); err != nil {
+		t.Fatalf("unmarshal lgc-223: %v", err)
+	}
+	if spoilerCard.Metadata.Source != scrape.PiltoverSourceName {
+		t.Fatalf("spoiler Metadata.Source = %q, want %q", spoilerCard.Metadata.Source, scrape.PiltoverSourceName)
+	}
+	if spoilerCard.Metadata.FirstSeenOn == nil {
+		t.Fatalf("spoiler FirstSeenOn = nil, want timestamp")
+	}
+
+	// New LGC set created and existing VEN set count incremented (1 official + 1 promo = 2).
+	if lgcSet, err := st.GetSetByID(context.Background(), "LGC"); err != nil || lgcSet.CardCount != 1 {
+		t.Fatalf("LGC set = (%+v, %v), want count 1", lgcSet, err)
+	}
+	if venSet, err := st.GetSetByID(context.Background(), "VEN"); err != nil || venSet.CardCount != 2 {
+		t.Fatalf("VEN set = (%+v, %v), want count 2", venSet, err)
+	}
+}
+
+func TestSyncer_Run_OverlayHandoverToOfficialPreservesFirstSeen(t *testing.T) {
+	body := loadSampleFixture(t)
+	st, _ := storetest.NewStore(t)
+
+	// Sync 1: official fixture does not have lgc-223, so overlay supplies it.
+	// Simulate handover by seeding lgc-223 via overlay, then running again with
+	// official gallery containing ogn-011 only vs overlay, and verify handover on
+	// an ID that starts in overlay and later appears in official.
+	// Build a fixture variant missing ogn-011 for run 1, then full fixture for run 2.
+	var pageObj map[string]any
+	startTag := `<script id="__NEXT_DATA__" type="application/json">`
+	bodyStr := string(body)
+	sIdx := strings.Index(bodyStr, startTag)
+	eIdx := strings.Index(bodyStr[sIdx:], `</script>`)
+	if err := json.Unmarshal([]byte(bodyStr[sIdx+len(startTag):sIdx+eIdx]), &pageObj); err != nil {
+		t.Fatalf("parse fixture json: %v", err)
+	}
+	blades := pageObj["props"].(map[string]any)["pageProps"].(map[string]any)["page"].(map[string]any)["blades"].([]any)
+	var trimmedItems []any
+	for _, b := range blades {
+		bm := b.(map[string]any)
+		if cardsObj, ok := bm["cards"].(map[string]any); ok {
+			for _, item := range cardsObj["items"].([]any) {
+				if item.(map[string]any)["id"] == "ogn-011-298" {
+					continue
+				}
+				trimmedItems = append(trimmedItems, item)
+			}
+			cardsObj["items"] = trimmedItems
+		}
+	}
+	trimmedJSON, _ := json.Marshal(pageObj)
+	bodyWithoutOgn011 := []byte(bodyStr[:sIdx+len(startTag)] + string(trimmedJSON) + bodyStr[sIdx+eIdx:])
+
+	var serveFull atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if serveFull.Load() {
+			_, _ = w.Write(body)
+			return
+		}
+		_, _ = w.Write(bodyWithoutOgn011)
+	}))
+	t.Cleanup(srv.Close)
+
+	overlayCard := storetest.SampleCard("ogn-011", "Abandon (Spoiler)", "OGN", 11)
+	overlayCard.Metadata.Source = scrape.PiltoverSourceName
+	syn := &scrape.Syncer{
+		Store:   st,
+		Client:  scrape.NewClient(scrape.ClientConfig{BaseURL: srv.URL, UserAgent: "test"}),
+		Overlay: &stubOverlay{cards: []*domain.Card{overlayCard}},
+	}
+
+	// Run 1: ogn-011 comes from overlay.
+	if err := syn.Run(context.Background()); err != nil {
+		t.Fatalf("Run 1: %v", err)
+	}
+	row1, err := st.GetCardByRiftboundID(context.Background(), "ogn-011")
+	if err != nil {
+		t.Fatalf("Run 1 lookup: %v", err)
+	}
+	var card1 domain.Card
+	_ = json.Unmarshal(row1.Payload, &card1)
+	if card1.Metadata.Source != scrape.PiltoverSourceName || card1.Metadata.FirstSeenOn == nil {
+		t.Fatalf("Run 1 ogn-011 = %+v, want piltoverarchive source and FirstSeenOn", card1.Metadata)
+	}
+	firstSeen1 := *card1.Metadata.FirstSeenOn
+
+	// Run 2: ogn-011 graduates to official playriftbound.com.
+	serveFull.Store(true)
+	if err := syn.Run(context.Background()); err != nil {
+		t.Fatalf("Run 2: %v", err)
+	}
+	row2, err := st.GetCardByRiftboundID(context.Background(), "ogn-011")
+	if err != nil {
+		t.Fatalf("Run 2 lookup: %v", err)
+	}
+	var card2 domain.Card
+	_ = json.Unmarshal(row2.Payload, &card2)
+	if card2.Name != "Abandon" {
+		t.Fatalf("Run 2 Name = %q, want official 'Abandon'", card2.Name)
+	}
+	if card2.Metadata.Source != "" {
+		t.Fatalf("Run 2 Metadata.Source = %q, want empty (official)", card2.Metadata.Source)
+	}
+	if card2.Metadata.FirstSeenOn == nil || *card2.Metadata.FirstSeenOn != firstSeen1 {
+		t.Fatalf("Run 2 FirstSeenOn = %v, want preserved %q", card2.Metadata.FirstSeenOn, firstSeen1)
+	}
+}
+
+func TestSyncer_Run_OverlayFailureDoesNotFailOfficialSync(t *testing.T) {
+	upstream := upstreamFromFixture(t, loadSampleFixture(t))
+	st, _ := storetest.NewStore(t)
+	alert := &recordingSender{}
+
+	syn := &scrape.Syncer{
+		Store:   st,
+		Client:  scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test"}),
+		Overlay: &stubOverlay{err: errors.New("piltover 502")},
+		Alert:   alert,
+	}
+	if err := syn.Run(context.Background()); err != nil {
+		t.Fatalf("Run failed on overlay error: %v", err)
+	}
+	count, err := st.CountCards(context.Background())
+	if err != nil || count != 8 {
+		t.Fatalf("CountCards = (%d, %v), want 8 official cards", count, err)
+	}
+	var sawWarning bool
+	for _, msg := range alert.messages() {
+		if strings.Contains(msg, "overlay warning") && strings.Contains(msg, "piltover 502") {
+			sawWarning = true
+		}
+	}
+	if !sawWarning {
+		t.Fatalf("expected overlay warning alert, got %v", alert.messages())
+	}
+}
+
+func TestSyncer_Run_ThresholdsValidatedBeforeOverlay(t *testing.T) {
+	upstream := upstreamFromFixture(t, loadSampleFixture(t))
+	st, _ := storetest.NewStore(t)
+
+	// Official fixture has 8 cards; MinCount=10 must still reject even with 5 overlay cards.
+	extra := make([]*domain.Card, 0, 5)
+	for i := 1; i <= 5; i++ {
+		c := storetest.SampleCard("lgc-00"+string(rune('0'+i)), "Spoiler", "LGC", i)
+		c.Metadata.Source = scrape.PiltoverSourceName
+		extra = append(extra, c)
+	}
+	syn := &scrape.Syncer{
+		Store:    st,
+		Client:   scrape.NewClient(scrape.ClientConfig{BaseURL: upstream.URL, UserAgent: "test"}),
+		Overlay:  &stubOverlay{cards: extra},
+		MinCount: 10,
+	}
+	if err := syn.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "only 8 cards parsed") {
+		t.Fatalf("Run err = %v, want MinCount rejection on official count", err)
 	}
 }

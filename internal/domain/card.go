@@ -76,6 +76,8 @@ type Media struct {
 // Metadata is the inferred/derived/cleaned fields. `FirstSeenOn` and
 // `UpdatedOn` are derived at read time by the store from `cards.first_seen_at`
 // and `cards.updated_at` — they are nil in the upstream gallery payload.
+// `Source` is empty (omitted) for official playriftbound.com cards and set to
+// the supplemental source identifier (e.g. "piltoverarchive") for overlay cards.
 type Metadata struct {
 	CleanName    string  `json:"clean_name"`
 	FirstSeenOn  *string `json:"first_seen_on"`
@@ -83,4 +85,5 @@ type Metadata struct {
 	AlternateArt bool    `json:"alternate_art"`
 	Overnumbered bool    `json:"overnumbered"`
 	Signature    bool    `json:"signature"`
+	Source       string  `json:"source,omitempty"`
 }

@@ -40,9 +40,17 @@ const (
 //
 // On failure it records only the latest Sync Attempt and sends an alert.
 // On success with card changes it logs and alerts the snapshot diff summary.
+// OverlaySource provides supplemental cards (such as early spoilers or promos)
+// that are merged into a Gallery Snapshot only when their Riftbound ID is not
+// already present in the official playriftbound.com gallery.
+type OverlaySource interface {
+	FetchCards(ctx context.Context) ([]*domain.Card, error)
+}
+
 type Syncer struct {
 	Store               *store.Store
 	Client              *Client
+	Overlay             OverlaySource
 	Alert               health.AlertSender
 	Logger              *slog.Logger
 	MinCount            int
@@ -107,6 +115,8 @@ func (s *Syncer) Run(ctx context.Context) error {
 		return s.fail(ctx, err)
 	}
 
+	candidate = s.mergeOverlay(ctx, candidate)
+
 	diff, err := s.Store.SyncSnapshot(ctx, candidate.Cards, candidate.Sets, store.SnapshotMetadata{
 		BuildID: candidate.BuildID,
 	})
@@ -146,6 +156,57 @@ func (s *Syncer) fail(_ context.Context, err error) error {
 		s.Logger.Warn("alert send failed", "err", alertErr)
 	}
 	return err
+}
+
+func (s *Syncer) mergeOverlay(ctx context.Context, official *snapshotCandidate) *snapshotCandidate {
+	if s.Overlay == nil {
+		return official
+	}
+	overlayCards, err := s.Overlay.FetchCards(ctx)
+	if err != nil {
+		s.Logger.Warn("overlay source failed; publishing official snapshot only", "err", err)
+		alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		msg := truncateAlert(fmt.Sprintf("riftapi overlay warning (official sync proceeding): %v", err))
+		if alertErr := s.Alert.Send(alertCtx, msg); alertErr != nil {
+			s.Logger.Warn("overlay warning alert failed", "err", alertErr)
+		}
+		return official
+	}
+
+	present := make(map[string]struct{}, len(official.Cards))
+	for _, card := range official.Cards {
+		present[strings.ToLower(strings.TrimSpace(card.RiftboundID))] = struct{}{}
+	}
+
+	merged := make([]*domain.Card, 0, len(official.Cards)+len(overlayCards))
+	merged = append(merged, official.Cards...)
+	added := 0
+	for _, card := range overlayCards {
+		if card == nil {
+			continue
+		}
+		normID := strings.ToLower(strings.TrimSpace(card.RiftboundID))
+		if normID == "" {
+			continue
+		}
+		if _, exists := present[normID]; exists {
+			continue
+		}
+		present[normID] = struct{}{}
+		merged = append(merged, card)
+		added++
+	}
+
+	s.Logger.Info("merged overlay cards",
+		"official", len(official.Cards),
+		"overlay_fetched", len(overlayCards),
+		"overlay_added", added,
+	)
+	if added == 0 {
+		return official
+	}
+	return buildCandidateFromCards(merged, official.BuildID)
 }
 
 func truncateAlert(msg string) string {

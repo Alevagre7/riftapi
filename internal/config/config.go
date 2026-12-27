@@ -33,6 +33,12 @@ type Config struct {
 	SyncMinCardCount int
 	SyncRequiredIDs  []string
 
+	// Piltover Archive supplemental overlay (riftapi-scraper only).
+	PiltoverEnabled   bool
+	PiltoverBaseURL   string
+	PiltoverMaxPages  int
+	PiltoverPageDelay time.Duration
+
 	// Telegram alerts (riftapi-scraper only).
 	TelegramAlertsEnabled bool
 	TelegramBotToken      string
@@ -74,6 +80,18 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	piltoverEnabled, err := getEnvBool("RIFTAPI_PILTOVER_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+	piltoverMaxPages, err := getEnvInt("RIFTAPI_PILTOVER_MAX_PAGES", 25)
+	if err != nil {
+		return nil, err
+	}
+	piltoverPageDelayMs, err := getEnvInt("RIFTAPI_PILTOVER_PAGE_DELAY_MS", 250)
+	if err != nil {
+		return nil, err
+	}
 	requiredIDs := getEnvDefault("RIFTAPI_SYNC_REQUIRED_IDS", "ogn-011,unl-001,sfd-001,ven-001")
 	if _, ok := os.LookupEnv("RIFTAPI_SYNC_REQUIRED_IDS"); ok {
 		// Unlike most string settings, an explicitly empty required-ID list
@@ -90,6 +108,10 @@ func Load() (*Config, error) {
 		SyncEnabled:           syncEnabled,
 		SyncMinCardCount:      minCardCount,
 		SyncRequiredIDs:       splitCSV(requiredIDs),
+		PiltoverEnabled:       piltoverEnabled,
+		PiltoverBaseURL:       strings.TrimSpace(getEnvDefault("RIFTAPI_PILTOVER_BASE_URL", "https://piltoverarchive.com")),
+		PiltoverMaxPages:      piltoverMaxPages,
+		PiltoverPageDelay:     time.Duration(piltoverPageDelayMs) * time.Millisecond,
 		TelegramAlertsEnabled: alertsEnabled,
 		TelegramBotToken:      getEnvDefault("RIFTAPI_TELEGRAM_BOT_TOKEN", ""),
 		TelegramAdminChatID:   getEnvDefault("RIFTAPI_TELEGRAM_ADMIN_CHAT_ID", ""),
@@ -125,6 +147,17 @@ func (c *Config) Validate() error {
 	}
 	if c.SyncMinCardCount < 0 {
 		return fmt.Errorf("invalid sync min card count: %d", c.SyncMinCardCount)
+	}
+	if c.PiltoverEnabled {
+		if strings.TrimSpace(c.PiltoverBaseURL) == "" {
+			return fmt.Errorf("piltover base URL cannot be empty when RIFTAPI_PILTOVER_ENABLED=true")
+		}
+		if c.PiltoverMaxPages <= 0 || c.PiltoverMaxPages > 100 {
+			return fmt.Errorf("invalid piltover max pages: %d (want 1-100)", c.PiltoverMaxPages)
+		}
+		if c.PiltoverPageDelay < 0 {
+			return fmt.Errorf("invalid piltover page delay: %s", c.PiltoverPageDelay)
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
 	case "debug", "info", "warn", "error":

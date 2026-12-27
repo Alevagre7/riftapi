@@ -44,7 +44,8 @@ _Avoid_: "Refresh" (the codebase and operational vocabulary use "sync"), "Snapsh
 
 | Concept | Source | Notes |
 |---|---|---|
-| Card fields (name, type, rarity, text, image) | `playriftbound.com/en-us/card-gallery/` `__NEXT_DATA__` | Scraper is sole source |
+| Card fields (name, type, rarity, text, image) | `playriftbound.com/en-us/card-gallery/` `__NEXT_DATA__` (primary); `piltoverarchive.com/cards` RSC payload (optional supplemental overlay when `RIFTAPI_PILTOVER_ENABLED=true`) | Official gallery always takes precedence on matching `riftbound_id`; overlay cards carry `metadata.source="piltoverarchive"` |
+| `metadata.source` | derived by `riftapi` | Omitted for official `playriftbound.com` cards; `"piltoverarchive"` for supplemental overlay cards until replaced by the official gallery |
 | `tcgplayer_id` | not stored | Missing from gallery; left null |
 | `text.flavour` | not stored | Not separated from rules text in gallery |
 | `metadata.first_seen_on` | derived by `riftapi` | Projected at read time from `cards.first_seen_at` (canonical UTC RFC3339); set only when a Riftbound ID is first ever recorded in `card_seen_history`, preserved across edits and transient removals, left `null` for pre-005 baseline rows |
